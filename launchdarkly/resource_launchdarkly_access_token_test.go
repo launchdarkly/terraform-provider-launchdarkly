@@ -3,6 +3,7 @@ package launchdarkly
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -87,6 +88,13 @@ resource "launchdarkly_access_token" "test" {
 		effect = "allow"
 		resources = ["proj/*:env/staging"]
 	}]
+}
+`
+	testAccAccessTokenWithExpiry = `
+resource "launchdarkly_access_token" "test" {
+	name = "Access token - %s"
+	role = "reader"
+	expiry = %d
 }
 `
 )
@@ -241,6 +249,43 @@ func TestAccAccessToken_Update(t *testing.T) {
 					resource.TestCheckResourceAttr(resourceName, "inline_roles.0.resources.#", "1"),
 					resource.TestCheckResourceAttr(resourceName, "inline_roles.0.resources.0", "proj/*:env/production"),
 					resource.TestCheckResourceAttr(resourceName, "inline_roles.0.effect", "deny"),
+				),
+			},
+		},
+	})
+}
+
+func TestAccAccessToken_Expiry(t *testing.T) {
+	name := acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum)
+	resourceName := "launchdarkly_access_token.test"
+	expiry := time.Now().Add(24 * time.Hour).UnixMilli()
+	laterExpiry := time.Now().Add(48 * time.Hour).UnixMilli()
+	resource.ParallelTest(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+		},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckAccessTokenDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(testAccAccessTokenWithExpiry, name, expiry),
+				Check: resource.ComposeTestCheckFunc(
+					testAccCheckAccessTokenExists(resourceName),
+					resource.TestCheckResourceAttr(resourceName, EXPIRY, fmt.Sprintf("%d", expiry)),
+				),
+			},
+			{
+				Config: fmt.Sprintf(testAccAccessTokenWithExpiry, name, laterExpiry),
+				Check: resource.ComposeTestCheckFunc(
+					testAccCheckAccessTokenExists(resourceName),
+					resource.TestCheckResourceAttr(resourceName, EXPIRY, fmt.Sprintf("%d", laterExpiry)),
+				),
+			},
+			{
+				// Removing expiry from config keeps the existing value; no diff.
+				Config: fmt.Sprintf(testAccAccessTokenCreate, name),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, EXPIRY, fmt.Sprintf("%d", laterExpiry)),
 				),
 			},
 		},
