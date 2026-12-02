@@ -39,6 +39,10 @@ func excludedKeyValue(exclude types.Bool, value string) types.String {
 // attribute when its sibling `exclude_keys_from_state` attribute is true.
 // Without it the attribute would show as "(known after apply)" on every
 // update even though apply always stores null.
+//
+// When the flag is unknown at plan time (for example it comes from another
+// resource's output), apply may store either null or the key, so the key is
+// planned as unknown rather than copied from state.
 func nullWhenKeysExcludedFromState() planmodifier.String {
 	return nullWhenKeysExcludedModifier{}
 }
@@ -46,7 +50,7 @@ func nullWhenKeysExcludedFromState() planmodifier.String {
 type nullWhenKeysExcludedModifier struct{}
 
 func (m nullWhenKeysExcludedModifier) Description(_ context.Context) string {
-	return "Plans a null value when exclude_keys_from_state is true."
+	return "Plans a null value when exclude_keys_from_state is true, and an unknown value when it is unknown."
 }
 
 func (m nullWhenKeysExcludedModifier) MarkdownDescription(ctx context.Context) string {
@@ -64,7 +68,10 @@ func (m nullWhenKeysExcludedModifier) PlanModifyString(ctx context.Context, req 
 	if diags.HasError() {
 		return
 	}
-	if excludeKeysFromStateEnabled(exclude) {
+	switch {
+	case exclude.IsUnknown():
+		resp.PlanValue = types.StringUnknown()
+	case excludeKeysFromStateEnabled(exclude):
 		resp.PlanValue = types.StringNull()
 	}
 }

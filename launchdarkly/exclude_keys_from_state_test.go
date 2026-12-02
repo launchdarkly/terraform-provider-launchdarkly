@@ -5,8 +5,13 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	ldapi "github.com/launchdarkly/api-client-go/v25"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -104,6 +109,80 @@ func TestMarkEnvSecretsUnknownExcludeKeysFromState(t *testing.T) {
 	assert.True(t, stored[API_KEY].IsNull())
 	assert.True(t, stored[MOBILE_KEY].IsNull())
 	assert.Equal(t, types.StringValue("csid-stored"), stored[CLIENT_SIDE_ID])
+
+	// A flag that is unknown at plan time (for example from another
+	// resource's output) may be true or false at apply, so the keys are
+	// unknown rather than copied from state, whatever state holds.
+	planMap = types.MapValueMust(environmentObjectType, map[string]attr.Value{
+		"stored":      testEnvObject(t, "stored", types.BoolUnknown(), empty, empty, empty),
+		"excluded":    testEnvObject(t, "excluded", types.BoolUnknown(), empty, empty, empty),
+		"new-unknown": testEnvObject(t, "new-unknown", types.BoolUnknown(), empty, empty, empty),
+	})
+	out, diags = markEnvSecretsUnknown(ctx, planMap, stateMap)
+	require.False(t, diags.HasError(), "%v", diags)
+	stored = attrsFor("stored")
+	assert.True(t, stored[API_KEY].IsUnknown())
+	assert.True(t, stored[MOBILE_KEY].IsUnknown())
+	assert.Equal(t, types.StringValue("csid-stored"), stored[CLIENT_SIDE_ID])
+	excluded = attrsFor("excluded")
+	assert.True(t, excluded[API_KEY].IsUnknown())
+	assert.True(t, excluded[MOBILE_KEY].IsUnknown())
+	assert.Equal(t, types.StringValue("csid-excluded"), excluded[CLIENT_SIDE_ID])
+	newUnknown := attrsFor("new-unknown")
+	assert.True(t, newUnknown[API_KEY].IsUnknown())
+	assert.True(t, newUnknown[MOBILE_KEY].IsUnknown())
+	assert.True(t, newUnknown[CLIENT_SIDE_ID].IsUnknown())
+}
+
+// TestNullWhenKeysExcludedFromStateModifier runs the launchdarkly_environment
+// api_key plan modifier against each value of exclude_keys_from_state, with
+// a known key in state.
+func TestNullWhenKeysExcludedFromStateModifier(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var schemaResp resource.SchemaResponse
+	NewEnvironmentResource().Schema(ctx, resource.SchemaRequest{}, &schemaResp)
+	require.False(t, schemaResp.Diagnostics.HasError(), "%v", schemaResp.Diagnostics)
+	s := schemaResp.Schema
+
+	planWithExclude := func(exclude tftypes.Value) tfsdk.Plan {
+		objType, ok := s.Type().TerraformType(ctx).(tftypes.Object)
+		require.True(t, ok)
+		vals := make(map[string]tftypes.Value, len(objType.AttributeTypes))
+		for name, typ := range objType.AttributeTypes {
+			vals[name] = tftypes.NewValue(typ, nil)
+		}
+		vals[EXCLUDE_KEYS_FROM_STATE] = exclude
+		return tfsdk.Plan{Schema: s, Raw: tftypes.NewValue(objType, vals)}
+	}
+
+	stateKey := types.StringValue("sdk-stored")
+	cases := []struct {
+		name    string
+		exclude tftypes.Value
+		check   func(t *testing.T, v types.String)
+	}{
+		{"null keeps the prior plan value", tftypes.NewValue(tftypes.Bool, nil), func(t *testing.T, v types.String) { assert.Equal(t, stateKey, v) }},
+		{"false keeps the prior plan value", tftypes.NewValue(tftypes.Bool, false), func(t *testing.T, v types.String) { assert.Equal(t, stateKey, v) }},
+		{"true plans null", tftypes.NewValue(tftypes.Bool, true), func(t *testing.T, v types.String) { assert.True(t, v.IsNull()) }},
+		{"unknown plans unknown", tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue), func(t *testing.T, v types.String) { assert.True(t, v.IsUnknown()) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := planmodifier.StringRequest{
+				Path:       path.Root(API_KEY),
+				Plan:       planWithExclude(tc.exclude),
+				PlanValue:  stateKey,
+				StateValue: stateKey,
+			}
+			resp := &planmodifier.StringResponse{PlanValue: req.PlanValue}
+			nullWhenKeysExcludedFromState().PlanModifyString(ctx, req, resp)
+			require.False(t, resp.Diagnostics.HasError(), "%v", resp.Diagnostics)
+			tc.check(t, resp.PlanValue)
+		})
+	}
 }
 
 func TestEnvironmentObjectFromAPIExcludeKeysFromState(t *testing.T) {

@@ -179,3 +179,84 @@ func TestAccProject_ExcludeKeysFromStateOnCreate(t *testing.T) {
 		},
 	})
 }
+
+// testAccExcludeKeysFlag renders a terraform_data resource whose output feeds
+// exclude_keys_from_state. Its output is unknown at plan time whenever input
+// changes, which exercises planning with an unknown flag.
+func testAccExcludeKeysFlag(value bool) string {
+	return fmt.Sprintf(`
+resource "terraform_data" "exclude_keys_flag" {
+	input = %t
+}
+`, value)
+}
+
+// TestAccProject_ExcludeKeysFromStateUnknown sets exclude_keys_from_state
+// from a value that is only known at apply. The plan must not copy the
+// stored keys from state, or apply would store a different value than
+// planned.
+func TestAccProject_ExcludeKeysFromStateUnknown(t *testing.T) {
+	projectKey := acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum)
+	resourceName := "launchdarkly_project.exclude_keys"
+	secretEnvPath := tfjsonpath.New(ENVIRONMENTS).AtMapKey("secret-env")
+	secretAPIKey := "environments.secret-env." + API_KEY
+	secretMobileKey := "environments.secret-env." + MOBILE_KEY
+	unknownFlag := "exclude_keys_from_state = terraform_data.exclude_keys_flag.output"
+	var apiKey string
+
+	resource.ParallelTest(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+		},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckProjectDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccProjectExcludeKeys(projectKey, ""),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttrSet(resourceName, secretAPIKey),
+					testAccCaptureAttr(resourceName, secretAPIKey, &apiKey),
+				),
+			},
+			// Unknown flag that resolves to true: the keys leave state.
+			{
+				Config: testAccProjectExcludeKeys(projectKey, unknownFlag) + testAccExcludeKeysFlag(true),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(resourceName, plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue(resourceName, secretEnvPath.AtMapKey(API_KEY)),
+						plancheck.ExpectUnknownValue(resourceName, secretEnvPath.AtMapKey(MOBILE_KEY)),
+					},
+					PostApplyPostRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectEmptyPlan(),
+					},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "environments.secret-env."+EXCLUDE_KEYS_FROM_STATE, "true"),
+					resource.TestCheckNoResourceAttr(resourceName, secretAPIKey),
+					resource.TestCheckNoResourceAttr(resourceName, secretMobileKey),
+					resource.TestCheckResourceAttrSet(resourceName, "environments.plain-env."+API_KEY),
+				),
+			},
+			// Unknown flag that resolves to false: the keys return to state.
+			{
+				Config: testAccProjectExcludeKeys(projectKey, unknownFlag) + testAccExcludeKeysFlag(false),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(resourceName, plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue(resourceName, secretEnvPath.AtMapKey(API_KEY)),
+						plancheck.ExpectUnknownValue(resourceName, secretEnvPath.AtMapKey(MOBILE_KEY)),
+					},
+					PostApplyPostRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectEmptyPlan(),
+					},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "environments.secret-env."+EXCLUDE_KEYS_FROM_STATE, "false"),
+					testAccCheckAttrEqualsCaptured(resourceName, secretAPIKey, &apiKey),
+					resource.TestCheckResourceAttrSet(resourceName, secretMobileKey),
+				),
+			},
+		},
+	})
+}

@@ -244,3 +244,67 @@ resource "launchdarkly_environment" "exclude_keys" {
 		},
 	})
 }
+
+// TestAccEnvironment_ExcludeKeysFromStateUnknown sets exclude_keys_from_state
+// from a value that is only known at apply. The plan must leave the keys
+// unknown, since apply may store either null or the key.
+func TestAccEnvironment_ExcludeKeysFromStateUnknown(t *testing.T) {
+	projectKey := acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum)
+	resourceName := "launchdarkly_environment.exclude_keys"
+	unknownFlag := "exclude_keys_from_state = terraform_data.exclude_keys_flag.output"
+	var apiKey string
+
+	resource.ParallelTest(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+		},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: withRandomProject(projectKey, testAccEnvironmentExcludeKeys("")),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttrSet(resourceName, API_KEY),
+					testAccCaptureAttr(resourceName, API_KEY, &apiKey),
+				),
+			},
+			// Unknown flag that resolves to true: the keys leave state.
+			{
+				Config: withRandomProject(projectKey, testAccEnvironmentExcludeKeys(unknownFlag)+testAccExcludeKeysFlag(true)),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(resourceName, plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue(resourceName, tfjsonpath.New(API_KEY)),
+						plancheck.ExpectUnknownValue(resourceName, tfjsonpath.New(MOBILE_KEY)),
+					},
+					PostApplyPostRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectEmptyPlan(),
+					},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, EXCLUDE_KEYS_FROM_STATE, "true"),
+					resource.TestCheckNoResourceAttr(resourceName, API_KEY),
+					resource.TestCheckNoResourceAttr(resourceName, MOBILE_KEY),
+				),
+			},
+			// Unknown flag that resolves to false: the keys return to state.
+			{
+				Config: withRandomProject(projectKey, testAccEnvironmentExcludeKeys(unknownFlag)+testAccExcludeKeysFlag(false)),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(resourceName, plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue(resourceName, tfjsonpath.New(API_KEY)),
+						plancheck.ExpectUnknownValue(resourceName, tfjsonpath.New(MOBILE_KEY)),
+					},
+					PostApplyPostRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectEmptyPlan(),
+					},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, EXCLUDE_KEYS_FROM_STATE, "false"),
+					testAccCheckAttrEqualsCaptured(resourceName, API_KEY, &apiKey),
+					resource.TestCheckResourceAttrSet(resourceName, MOBILE_KEY),
+				),
+			},
+		},
+	})
+}
