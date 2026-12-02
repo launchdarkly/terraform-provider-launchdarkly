@@ -66,7 +66,7 @@ func (r *EnvironmentKeysEphemeralResource) Schema(_ context.Context, _ ephemeral
 			},
 			CLIENT_SIDE_ID: schema.StringAttribute{
 				Computed:    true,
-				Description: "The environment's client-side ID. This value is not secret: client-side SDKs embed it in the code they ship to browsers.",
+				Description: "The environment's client-side ID. This value is not secret. Client-side SDKs embed it in the code they ship to browsers.",
 			},
 		},
 	}

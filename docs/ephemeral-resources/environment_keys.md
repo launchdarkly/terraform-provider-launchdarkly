@@ -62,5 +62,5 @@ resource "aws_ssm_parameter" "launchdarkly_sdk_key" {
 ### Read-Only
 
 - `api_key` (String, Sensitive) The environment's server-side SDK key.
-- `client_side_id` (String) The environment's client-side ID. This value is not secret: client-side SDKs embed it in the code they ship to browsers.
+- `client_side_id` (String) The environment's client-side ID. This value is not secret. Client-side SDKs embed it in the code they ship to browsers.
 - `mobile_key` (String, Sensitive) The environment's mobile key.
