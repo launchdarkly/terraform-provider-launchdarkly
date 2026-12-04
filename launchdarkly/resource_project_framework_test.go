@@ -102,6 +102,8 @@ func testEnvPlanObject(t *testing.T, key string, tags []string, approvals types.
 		CONFIRM_CHANGES:      types.BoolValue(true),
 		TAGS:                 tagSet,
 		APPROVAL_SETTINGS:    approvals,
+		// Config-only opt-in; left unset as in a default config.
+		EXCLUDE_KEYS_FROM_STATE: types.BoolNull(),
 	})
 }
 
