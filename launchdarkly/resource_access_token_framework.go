@@ -124,7 +124,8 @@ func accessTokenSchemaAttributes() map[string]schema.Attribute {
 			Computed:    true,
 			Description: "An expiration date for the access token, expressed as a Unix epoch time in milliseconds. If omitted, the token expires according to your account's token expiration policy, or never if there is none. Removing this argument from your configuration does not remove an expiry that has been set.",
 			Validators: []validator.Int64{
-				int64validator.AtLeast(1),
+				// 2000-01-01 UTC in ms; catches expiry given in seconds by mistake.
+				int64validator.AtLeast(946684800000),
 			},
 		},
 		TOKEN: schema.StringAttribute{
