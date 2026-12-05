@@ -19,3 +19,10 @@ resource "launchdarkly_access_token" "token_with_policy_statements" {
   }]
   service_token = true
 }
+
+# With an expiry (Unix epoch time in milliseconds)
+resource "launchdarkly_access_token" "expiring_token" {
+  name   = "Short-lived reader token"
+  role   = "reader"
+  expiry = 1798675200000
+}
