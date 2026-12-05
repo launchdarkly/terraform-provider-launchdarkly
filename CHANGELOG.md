@@ -2,6 +2,13 @@
 
 All notable changes to the LaunchDarkly Terraform Provider will be documented in this file. This project adheres to [Semantic Versioning](http://semver.org).
 
+## [3.5.0](https://github.com/launchdarkly/terraform-provider-launchdarkly/compare/v3.4.0...v3.5.0) (2026-12-05)
+
+
+### Features
+
+* **REL-17246:** add expiry attribute to access token resource ([#587](https://github.com/launchdarkly/terraform-provider-launchdarkly/issues/587)) ([45bc43b](https://github.com/launchdarkly/terraform-provider-launchdarkly/commit/45bc43ba80e6e1c3e1fa48ce55ad401e749b198c))
+
 ## [3.4.0](https://github.com/launchdarkly/terraform-provider-launchdarkly/compare/v3.3.0...v3.4.0) (2026-12-03)
 
 
