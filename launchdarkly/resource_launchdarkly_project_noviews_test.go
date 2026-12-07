@@ -58,13 +58,13 @@ func newNoViewsProxy(t *testing.T) *httptest.Server {
 		t.Fatalf("invalid upstream host %q: %v", upstreamHost, err)
 	}
 
-	rp := httputil.NewSingleHostReverseProxy(upstream)
-	director := rp.Director
-	rp.Director = func(r *http.Request) {
-		director(r)
-		r.Host = upstream.Host
-		// Plain bodies so ModifyResponse can rewrite JSON.
-		r.Header.Set("Accept-Encoding", "identity")
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(upstream)
+			r.SetXForwarded()
+			// Plain bodies so ModifyResponse can rewrite JSON.
+			r.Out.Header.Set("Accept-Encoding", "identity")
+		},
 	}
 	rp.ModifyResponse = func(resp *http.Response) error {
 		if !strings.HasPrefix(resp.Request.URL.Path, "/api/v2/projects") ||
@@ -103,6 +103,43 @@ func newNoViewsProxy(t *testing.T) *httptest.Server {
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+func TestNoViewsProxyForwardsProjectRequest(t *testing.T) {
+	upstream := httptest.NewUnstartedServer(nil)
+	wantHost := upstream.Listener.Addr().String()
+	upstream.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() != "/api/v2/projects/test?limit=1" || r.Host != wantHost {
+			http.Error(w, "unexpected project request", http.StatusBadRequest)
+			return
+		}
+		if r.Header.Get("Accept-Encoding") != "identity" {
+			http.Error(w, "expected uncompressed response", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"key":"test","requireViewAssociationForNewFlags":true}`)
+	})
+	upstream.Start()
+	t.Cleanup(upstream.Close)
+	t.Setenv(LAUNCHDARKLY_API_HOST, upstream.URL)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, newNoViewsProxy(t).URL+"/api/v2/projects/test?limit=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := upstream.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || string(body) != `{"key":"test"}` {
+		t.Fatalf("unexpected proxy response: status %d, body %s", resp.StatusCode, body)
+	}
 }
 
 // proxiedProvider wraps the real provider and overrides Configure so the
