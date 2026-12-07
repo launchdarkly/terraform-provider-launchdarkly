@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -40,6 +41,7 @@ type AccessTokenResourceModel struct {
 	InlineRoles       types.List   `tfsdk:"inline_roles"`
 	ServiceToken      types.Bool   `tfsdk:"service_token"`
 	DefaultAPIVersion types.Int64  `tfsdk:"default_api_version"`
+	Expiry            types.Int64  `tfsdk:"expiry"`
 	Token             types.String `tfsdk:"token"`
 }
 
@@ -113,6 +115,17 @@ func accessTokenSchemaAttributes() map[string]schema.Attribute {
 			},
 			Validators: []validator.Int64{
 				apiVersionValidator{},
+			},
+		},
+		EXPIRY: schema.Int64Attribute{
+			Optional: true,
+			// Computed because LaunchDarkly can set an expiry when none is
+			// configured (an account token expiration policy default).
+			Computed:    true,
+			Description: "An expiration date for the access token, expressed as a Unix epoch time in milliseconds. If omitted, the token expires according to your account's token expiration policy, or never if there is none. Removing this argument from your configuration does not remove an expiry that has been set.",
+			Validators: []validator.Int64{
+				// 2000-01-01 UTC in ms; catches expiry given in seconds by mistake.
+				int64validator.AtLeast(946684800000),
 			},
 		},
 		TOKEN: schema.StringAttribute{
@@ -194,6 +207,10 @@ func (r *AccessTokenResource) Configure(_ context.Context, req resource.Configur
 // expire-driven reset path; expire has been removed in v3 but the
 // state-preservation logic is still useful when upgrading from
 // states where default_api_version was unset.
+//
+// It also carries expiry over from state when it is not configured,
+// including a null state value, which a per-attribute UseStateForUnknown
+// skips and would plan "(known after apply)" on every run.
 func (r *AccessTokenResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
 		return
@@ -205,16 +222,13 @@ func (r *AccessTokenResource) ModifyPlan(ctx context.Context, req resource.Modif
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if !config.DefaultAPIVersion.IsNull() {
-		return
+	if config.DefaultAPIVersion.IsNull() && plan.DefaultAPIVersion.IsUnknown() &&
+		!state.DefaultAPIVersion.IsNull() && !state.DefaultAPIVersion.IsUnknown() {
+		plan.DefaultAPIVersion = state.DefaultAPIVersion
 	}
-	if state.DefaultAPIVersion.IsNull() || state.DefaultAPIVersion.IsUnknown() {
-		return
+	if config.Expiry.IsNull() && plan.Expiry.IsUnknown() {
+		plan.Expiry = state.Expiry
 	}
-	if !plan.DefaultAPIVersion.IsUnknown() {
-		return
-	}
-	plan.DefaultAPIVersion = state.DefaultAPIVersion
 	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 }
 
@@ -234,6 +248,11 @@ func (r *AccessTokenResource) Create(ctx context.Context, req resource.CreateReq
 	if !plan.DefaultAPIVersion.IsNull() && !plan.DefaultAPIVersion.IsUnknown() && plan.DefaultAPIVersion.ValueInt64() != 0 {
 		v := int32(plan.DefaultAPIVersion.ValueInt64())
 		body.DefaultApiVersion = &v
+	}
+	// Leave expiry out when unset so LaunchDarkly can apply the account's
+	// token expiration policy.
+	if !plan.Expiry.IsNull() && !plan.Expiry.IsUnknown() {
+		body.Expiry = ldapi.PtrInt64(plan.Expiry.ValueInt64())
 	}
 
 	// Precedence: inline_roles > custom_roles > role.
@@ -355,6 +374,12 @@ func (r *AccessTokenResource) Update(ctx context.Context, req resource.UpdateReq
 		}
 	}
 
+	// ModifyPlan keeps the planned expiry equal to state unless it is
+	// configured, so a known, changed value is always a user-set expiry.
+	if !plan.Expiry.IsNull() && !plan.Expiry.IsUnknown() && !plan.Expiry.Equal(state.Expiry) {
+		patch = append(patch, patchReplace("/expiry", plan.Expiry.ValueInt64()))
+	}
+
 	err = r.client.withConcurrency(r.client.ctx, func() error {
 		_, _, e := r.client.ld.AccessTokensApi.PatchToken(r.client.ctx, id).PatchOperation(patch).Execute()
 		return e
@@ -421,6 +446,11 @@ func (r *AccessTokenResource) readIntoModel(
 	}
 	if accessToken.DefaultApiVersion != nil {
 		data.DefaultAPIVersion = types.Int64Value(int64(*accessToken.DefaultApiVersion))
+	}
+	if accessToken.Expiry != nil {
+		data.Expiry = types.Int64Value(*accessToken.Expiry)
+	} else {
+		data.Expiry = types.Int64Null()
 	}
 
 	if len(accessToken.CustomRoleIds) > 0 {
