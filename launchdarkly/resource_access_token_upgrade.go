@@ -31,6 +31,7 @@ type AccessTokenResourceModelV0 struct {
 
 func accessTokenSchemaAttributesV0() map[string]schema.Attribute {
 	attrs := accessTokenSchemaAttributes()
+	delete(attrs, EXPIRY) // added after v0; the v0 model has no such field
 	attrs[EXPIRE] = schema.Int64Attribute{
 		Optional:           true,
 		Description:        "An expiration time for the current token secret, expressed as a Unix epoch time. Replace the computed token secret with a new value. The expired secret will no longer be able to authorize usage of the LaunchDarkly API. This field argument is **deprecated**. Please update your config to remove `expire` to maintain compatibility with future versions",

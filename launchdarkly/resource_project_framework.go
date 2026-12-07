@@ -339,6 +339,12 @@ func (r *ProjectResource) ValidateConfig(ctx context.Context, req resource.Valid
 // Because environments is now a map keyed by env key, matching is by map
 // key directly: for each plan env, if state has the same key reuse its
 // sensitive values; otherwise mark them Unknown so Apply can fill them in.
+//
+// When an env sets exclude_keys_from_state = true, api_key and mobile_key
+// are planned as null because Apply always stores null for them. When the
+// opt-in is turned back off, the state holds null for those keys, so they
+// are marked Unknown rather than reused. When the flag itself is unknown at
+// plan time, api_key and mobile_key are marked Unknown too.
 func markEnvSecretsUnknown(_ context.Context, planMap, stateMap types.Map) (types.Map, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	if planMap.IsNull() || planMap.IsUnknown() {
@@ -366,6 +372,15 @@ func markEnvSecretsUnknown(_ context.Context, planMap, stateMap types.Map) (type
 		}
 	}
 
+	// secretOrUnknown reuses a known, non-null state value, and otherwise
+	// defers to Apply.
+	secretOrUnknown := func(v attr.Value, ok bool) attr.Value {
+		if !ok || v == nil || v.IsNull() || v.IsUnknown() {
+			return types.StringUnknown()
+		}
+		return v
+	}
+
 	out := make(map[string]attr.Value, len(planEls))
 	for key, el := range planEls {
 		obj, ok := el.(basetypes.ObjectValue)
@@ -379,15 +394,22 @@ func markEnvSecretsUnknown(_ context.Context, planMap, stateMap types.Map) (type
 		// the real key — an inconsistency the framework reports as "sensitive"
 		// because the env object contains sensitive members.
 		attrs[KEY] = types.StringValue(key)
-		if secrets, ok := stateByKey[key]; ok {
-			attrs[API_KEY] = secrets.api
-			attrs[MOBILE_KEY] = secrets.mobile
-			attrs[CLIENT_SIDE_ID] = secrets.csid
-		} else {
+		secrets, inState := stateByKey[key]
+		exclude, _ := attrs[EXCLUDE_KEYS_FROM_STATE].(basetypes.BoolValue)
+		switch {
+		case exclude.IsUnknown():
+			// The flag is only known at apply, which may store either null
+			// or the key, so neither can be planned from state.
 			attrs[API_KEY] = types.StringUnknown()
 			attrs[MOBILE_KEY] = types.StringUnknown()
-			attrs[CLIENT_SIDE_ID] = types.StringUnknown()
+		case excludeKeysFromStateEnabled(exclude):
+			attrs[API_KEY] = types.StringNull()
+			attrs[MOBILE_KEY] = types.StringNull()
+		default:
+			attrs[API_KEY] = secretOrUnknown(secrets.api, inState)
+			attrs[MOBILE_KEY] = secretOrUnknown(secrets.mobile, inState)
 		}
+		attrs[CLIENT_SIDE_ID] = secretOrUnknown(secrets.csid, inState)
 		newObj, d := types.ObjectValue(environmentAttrTypes, attrs)
 		diags.Append(d...)
 		out[key] = newObj
