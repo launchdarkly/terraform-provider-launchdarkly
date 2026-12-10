@@ -30,8 +30,9 @@ resource "launchdarkly_project" "example" {
   # environments is a map keyed by the environment key (the map key and the
   # nested `key` are the same value). Reordering, adding, or removing one
   # environment does not affect the others. The map is authoritative: an
-  # environment removed from it is deleted. To manage environments outside
-  # Terraform instead, add `lifecycle { ignore_changes = [environments] }`.
+  # environment removed from it is deleted. To manage environments with
+  # launchdarkly_environment resources or outside Terraform instead, omit
+  # environments.
   environments = {
     "production" = {
       key   = "production"
@@ -60,19 +61,19 @@ resource "launchdarkly_project" "example" {
 
 ### Required
 
-- `environments` (Attributes Map) Map of environments that belong to the project, keyed by environment `key`. This is the complete, authoritative set of the project's environments: any environment not present in the map is deleted on apply. Reordering, adding, or removing one environment does not affect the others. A project must have at least one environment.
-
-~> **Warning:** Changing an environment's key, which is the map key, deletes that environment, including its SDK keys and all of its flag targeting, and creates a new one. This is irreversible.
-
-To manage the project in Terraform but manage its environments elsewhere, such as in the LaunchDarkly UI or with [`launchdarkly_environment`](/docs/providers/launchdarkly/r/environment.html) resources, declare your initial environments and add `lifecycle { ignore_changes = [environments] }`.
-
--> **Note:** Mixing the use of nested `environments` and `launchdarkly_environment` resources for the same project is not recommended. `launchdarkly_environment` resources should be used together with `ignore_changes` on the project's `environments`, or when the encapsulating project is not managed in Terraform. (see [below for nested schema](#nestedatt--environments))
 - `key` (String) The project's unique key. A change in this field forces the destruction of the existing resource and the creation of a new one.
 - `name` (String) The project's name.
 
 ### Optional
 
 - `default_client_side_availability` (Attributes) Which client-side SDKs can use new flags by default. (see [below for nested schema](#nestedatt--default_client_side_availability))
+- `environments` (Attributes Map) Map of environments that belong to the project, keyed by environment `key`. When set, this is the complete, authoritative set of the project's environments: any environment not present in the map is deleted on apply, and an empty map (`{}`) means the project has no environments. Reordering, adding, or removing one environment does not affect the others.
+
+Omit `environments` to manage the project's environments with [`launchdarkly_environment`](/docs/providers/launchdarkly/r/environment.html) resources, or outside Terraform. When omitted, the provider does not read, create, or delete any of the project's environments, and a new project is created with no environments. Creating a project with no environments, whether `environments` is omitted or empty, requires a LaunchDarkly instance that allows projects without environments.
+
+~> **Warning:** Changing an environment's key, which is the map key, deletes that environment, including its SDK keys and all of its flag targeting, and creates a new one. This is irreversible.
+
+-> **Note:** Do not manage the same project's environments with both nested `environments` and `launchdarkly_environment` resources. Use `launchdarkly_environment` resources only when the project's `environments` is omitted, or when the project is not managed in Terraform. (see [below for nested schema](#nestedatt--environments))
 - `require_view_association_for_new_flags` (Boolean) Whether new flags created in this project must be associated with at least one view.
 - `require_view_association_for_new_segments` (Boolean) Whether new segments created in this project must be associated with at least one view.
 - `tags` (Set of String) Tags associated with your resource.
@@ -80,6 +81,15 @@ To manage the project in Terraform but manage its environments elsewhere, such a
 ### Read-Only
 
 - `id` (String) The ID of this resource.
+
+<a id="nestedatt--default_client_side_availability"></a>
+### Nested Schema for `default_client_side_availability`
+
+Required:
+
+- `using_environment_id` (Boolean)
+- `using_mobile_key` (Boolean)
+
 
 <a id="nestedatt--environments"></a>
 ### Nested Schema for `environments`
@@ -125,15 +135,57 @@ Optional:
 	 - `detail_column` (String) The name of the ServiceNow Change Request column LaunchDarkly uses to populate detailed approval request information. This is most commonly "justification".
 - `service_kind` (String) The kind of service associated with this approval. This determines which platform requests approval. Valid values are `servicenow`, `launchdarkly`. If you use a value other than `launchdarkly`, you must have already configured the integration in the LaunchDarkly UI or your apply will fail.
 
+## Managing environments with `launchdarkly_environment`
 
+The recommended pattern is to omit `environments` from the project and manage each environment with its own [`launchdarkly_environment`](/docs/providers/launchdarkly/r/environment.html) resource. When `environments` is omitted, the project resource does not read, create, or delete any of the project's environments, so each environment can be added, changed, or removed on its own:
 
-<a id="nestedatt--default_client_side_availability"></a>
-### Nested Schema for `default_client_side_availability`
+```terraform
+resource "launchdarkly_project" "example" {
+  key  = "example-project"
+  name = "Example project"
+}
 
-Required:
+resource "launchdarkly_environment" "production" {
+  project_key = launchdarkly_project.example.key
+  key         = "production"
+  name        = "Production"
+  color       = "EEEEEE"
+}
+```
 
-- `using_environment_id` (Boolean)
-- `using_mobile_key` (Boolean)
+A project that omits `environments` is created with no environments. Creating a project with no environments requires a LaunchDarkly instance that allows projects without environments. On an instance that does not, the create fails and asks you to declare at least one environment. Set `environments = {}` to state explicitly that the project has no environments; unlike omitting the attribute, an empty map is authoritative and deletes any environment the project has.
+
+Do not manage the same project's environments with both nested `environments` and `launchdarkly_environment` resources.
+
+### Migrating from nested `environments`
+
+To move a project's nested environments to `launchdarkly_environment` resources:
+
+1. Remove the `environments` attribute from the `launchdarkly_project` resource.
+2. Add a `launchdarkly_environment` resource for each environment, with the same `key`, `name`, `color`, and other settings it has today.
+3. Add an `import` block for each environment, with the ID `<project_key>/<environment_key>`, so Terraform adopts the existing environment instead of creating a new one.
+4. Run `terraform plan` and confirm that no environment is created or destroyed, then apply.
+
+```terraform
+resource "launchdarkly_project" "example" {
+  key  = "example-project"
+  name = "Example project"
+}
+
+import {
+  to = launchdarkly_environment.production
+  id = "example-project/production"
+}
+
+resource "launchdarkly_environment" "production" {
+  project_key = launchdarkly_project.example.key
+  key         = "production"
+  name        = "Production"
+  color       = "EEEEEE"
+}
+```
+
+Removing the `environments` attribute only changes Terraform state: the provider stops managing the environments and leaves every one of them in place, with its SDK keys and flag targeting. Because no environment is created or deleted, this migration works on any LaunchDarkly instance, including one that does not allow projects without environments. `import` blocks require Terraform 1.5 or later; on older versions, run `terraform import` for each environment instead.
 
 ## Keeping environment keys out of state
 
@@ -176,26 +228,6 @@ Import is supported using the following syntax:
 terraform import launchdarkly_project.example example-project
 ```
 
-**IMPORTANT:** On import, Terraform saves _all_ of the project's environments to state, keyed by their environment `key`. `environments` is authoritative: on a subsequent apply, any environment that is in state but absent from your configuration is **deleted**, along with its SDK keys and all flag targeting. To manage the project in Terraform but leave its environments to the LaunchDarkly UI, or to [`launchdarkly_environment`](/docs/providers/launchdarkly/r/environment.html) resources, declare your environments and use Terraform's [ignore changes](https://www.terraform.io/docs/language/meta-arguments/lifecycle.html#ignore_changes) lifecycle meta-argument:
-
-```terraform
-resource "launchdarkly_project" "example" {
-  lifecycle {
-    ignore_changes = [environments]
-  }
-  name = "testProject"
-  key  = "example-project"
-  environments = {
-    "production" = {
-      key   = "production"
-      name  = "Production"
-      color = "EEEEEE"
-    }
-  }
-  # after the initial create, environment changes are ignored
-}
-```
+**IMPORTANT:** On import, Terraform saves _all_ of the project's environments to state, keyed by their environment `key`. When your configuration sets `environments`, it is authoritative: on a subsequent apply, any environment that is in state but absent from your configuration is **deleted**, along with its SDK keys and all flag targeting. To leave the project's environments to the LaunchDarkly UI or to [`launchdarkly_environment`](/docs/providers/launchdarkly/r/environment.html) resources, omit `environments` from your configuration. The next apply then drops them from the project's state without deleting any of them.
 
 Because `environments` is a map keyed by environment `key`, reordering, adding, or removing one environment never forces changes to the others, and import is order-independent. Changing an environment's key, which is the map key, deletes the old environment and creates a new one.
-
-**Managing environment resources with Terraform should always be done on the project unless the project is not also managed with Terraform.**

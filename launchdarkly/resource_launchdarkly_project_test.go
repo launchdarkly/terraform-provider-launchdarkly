@@ -16,7 +16,8 @@ import (
 // (`environments = { "key" = { ... } }`): the count key is `environments.%`
 // and elements are addressed `environments.<key>.<attr>`. The object also has
 // an Optional+Computed `key` attribute that equals the map key (configs may
-// omit it). A project must declare at least one environment.
+// omit it). Omitting environments leaves the project's environments unmanaged
+// (see resource_launchdarkly_project_zero_envs_test.go).
 const (
 	testAccProjectCreate = `
 resource "launchdarkly_project" "test" {

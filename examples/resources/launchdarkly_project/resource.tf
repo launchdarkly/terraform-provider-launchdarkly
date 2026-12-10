@@ -13,8 +13,9 @@ resource "launchdarkly_project" "example" {
   # environments is a map keyed by the environment key (the map key and the
   # nested `key` are the same value). Reordering, adding, or removing one
   # environment does not affect the others. The map is authoritative: an
-  # environment removed from it is deleted. To manage environments outside
-  # Terraform instead, add `lifecycle { ignore_changes = [environments] }`.
+  # environment removed from it is deleted. To manage environments with
+  # launchdarkly_environment resources or outside Terraform instead, omit
+  # environments.
   environments = {
     "production" = {
       key   = "production"

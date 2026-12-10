@@ -250,9 +250,9 @@ func (r *ProjectResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		// Warn loudly when a managed environment is being removed. Because
-		// environments is authoritative, any key in state but absent from the
-		// plan is deleted on apply — which destroys the environment along with
+		// Warn loudly when a managed environment is being removed. Because a
+		// set environments map is authoritative, any key in state but absent
+		// from the plan is deleted on apply — which destroys the environment along with
 		// its SDK/mobile/client-side keys and all of its flag targeting.
 		// Renaming an environment's key shows up here too (old key removed,
 		// new key added). This is a warning, not an error: apply is the gate
@@ -261,7 +261,7 @@ func (r *ProjectResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 			resp.Diagnostics.AddAttributeWarning(
 				path.Root(ENVIRONMENTS),
 				"environment(s) will be deleted",
-				fmt.Sprintf("The following environment(s) will be deleted from project %q, including their SDK/mobile/client-side keys and all flag targeting — this is irreversible: %s.\n\nIf you are renaming an environment, note that changing the map key deletes the old environment and creates a new one. To manage these environments outside Terraform instead, add `lifecycle { ignore_changes = [environments] }`.", plan.Key.ValueString(), strings.Join(removed, ", ")),
+				fmt.Sprintf("The following environment(s) will be deleted from project %q, including their SDK/mobile/client-side keys and all flag targeting — this is irreversible: %s.\n\nIf you are renaming an environment, note that changing the map key deletes the old environment and creates a new one. To stop managing the project's environments in this resource instead, remove the `environments` attribute; that leaves every environment in place.", plan.Key.ValueString(), strings.Join(removed, ", ")),
 			)
 		}
 	}
@@ -277,16 +277,17 @@ func (r *ProjectResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 }
 
 // removedEnvKeys returns the env keys present in stateMap but absent from
-// planMap — the environments an apply would delete — in sorted order.
+// planMap — the environments an apply would delete — in sorted order. A
+// null plan means environments is no longer managed by this resource and an
+// unknown plan is not concrete yet; neither deletes anything, so both return
+// nil.
 func removedEnvKeys(planMap, stateMap types.Map) []string {
-	if stateMap.IsNull() || stateMap.IsUnknown() {
+	if planMap.IsNull() || planMap.IsUnknown() || stateMap.IsNull() || stateMap.IsUnknown() {
 		return nil
 	}
 	planKeys := map[string]bool{}
-	if !planMap.IsNull() && !planMap.IsUnknown() {
-		for k := range planMap.Elements() {
-			planKeys[k] = true
-		}
+	for k := range planMap.Elements() {
+		planKeys[k] = true
 	}
 	var removed []string
 	for k := range stateMap.Elements() {
@@ -463,7 +464,11 @@ func (r *ProjectResource) Create(ctx context.Context, req resource.CreateRequest
 	})
 	if err != nil {
 		if !isTimeoutError(err) {
-			resp.Diagnostics.AddError(fmt.Sprintf("failed to create project with name %s and projectKey %s: %s", plan.Name.ValueString(), projectKey, handleLdapiErr(err).Error()), "")
+			detail := ""
+			if isZeroEnvironmentProjectsUnsupportedErr(err) {
+				detail = zeroEnvironmentProjectsSupportTip + " Declare at least one environment in `environments`."
+			}
+			resp.Diagnostics.AddError(fmt.Sprintf("failed to create project with name %s and projectKey %s: %s", plan.Name.ValueString(), projectKey, handleLdapiErr(err).Error()), detail)
 			return
 		}
 		log.Printf("[DEBUG] Network timeout when creating project %q. This can happen with 20+ environments. Apply usually still succeeds.\n", projectKey)
@@ -540,6 +545,9 @@ func (r *ProjectResource) Delete(ctx context.Context, req resource.DeleteRequest
 func (r *ProjectResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(KEY), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+	// An empty (non-null) map makes the first Read capture every
+	// environment; a null one would mean the environments are unmanaged.
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(ENVIRONMENTS), types.MapValueMust(environmentObjectType, map[string]attr.Value{}))...)
 }
 
 func viewAssociationSettingNeedsPatch(plan, state types.Bool, isCreate bool) bool {
@@ -589,17 +597,21 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 		}
 	}
 
-	// Environment reconciliation. environments is an authoritative map keyed
-	// by env key: the plan's keys are the project's complete env set, so any
-	// state env absent from the plan is deleted. New envs are created BEFORE
-	// removed envs are deleted — LaunchDarkly rejects deleting a project's
-	// last environment, so a rename (remove + add) must go 1->2->1, never
-	// through 0.
+	// Environment reconciliation. A set environments value is an
+	// authoritative map keyed by env key: the plan's keys are the project's
+	// complete env set, so any state env absent from the plan is deleted.
+	// New envs are created BEFORE removed envs are deleted — LaunchDarkly
+	// instances that do not allow projects without environments reject
+	// deleting a project's last environment, so a rename (remove + add) goes
+	// 1->2->1 rather than through 0.
 	//
-	// Defensive guard: a null/unknown plan value means environments is not
-	// concrete (e.g. ignore_changes, or still being computed) — NOT "delete
-	// every environment". Skip reconciliation entirely in that case rather
-	// than risk deleting all environments off a non-concrete plan.
+	// A null plan value means the environments are not managed by this
+	// resource (the attribute is omitted, so they are managed with
+	// launchdarkly_environment resources or outside Terraform), and an
+	// unknown one is not concrete yet. Neither means "delete every
+	// environment", so reconciliation is skipped entirely. Removing the
+	// attribute therefore only changes state and leaves every environment in
+	// place. An empty map, by contrast, is authoritative: it deletes them all.
 	if plan.Environments.IsNull() || plan.Environments.IsUnknown() {
 		return diags
 	}
@@ -681,7 +693,7 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 			return e
 		})
 		if err != nil {
-			diags.AddError(fmt.Sprintf("failed to delete environment %q in project %q: %s", envKey, projectKey, handleLdapiErr(err).Error()), "")
+			diags.AddError(fmt.Sprintf("failed to delete environment %q in project %q: %s", envKey, projectKey, handleLdapiErr(err).Error()), lastEnvironmentDeleteErrDetail(err, projectKey, envKey))
 			return diags
 		}
 	}
@@ -711,13 +723,7 @@ func (r *ProjectResource) readIntoModel(ctx context.Context, projectKey string, 
 	diags.Append(d...)
 	data.DefaultClientSideAvailability = csaObj
 
-	// Environments — refresh the managed keys; on import/first read
-	// (null prior) surface all environments so import captures the project.
-	envItems := []ldapi.Environment{}
-	if project.Environments != nil {
-		envItems = project.Environments.Items
-	}
-	envMap, d := environmentsMapFromAPI(ctx, envItems, data.Environments)
+	envMap, d := projectEnvironmentsFromAPI(ctx, project, data.Environments)
 	diags.Append(d...)
 	data.Environments = envMap
 
@@ -815,15 +821,37 @@ func projectPostFromPlan(ctx context.Context, plan ProjectResourceModel) (ldapi.
 		}
 	}
 
+	// Always send environments, even when empty. The API client drops the
+	// field only when the slice is nil, and an omitted field makes
+	// LaunchDarkly create its default environments. A null environments
+	// value (unmanaged) and an empty map (authoritatively none) both create
+	// the project with no environments.
 	envPosts, d := environmentPostsFromPlan(ctx, plan.Environments)
 	diags.Append(d...)
 	if diags.HasError() {
 		return post, diags
 	}
-	if len(envPosts) > 0 {
-		post.Environments = envPosts
+	if envPosts == nil {
+		envPosts = []ldapi.EnvironmentPost{}
 	}
+	post.Environments = envPosts
 	return post, diags
+}
+
+// projectEnvironmentsFromAPI returns the environments value to store for a
+// project. A null prior means the environments are not managed by this
+// resource, so it stays null. Otherwise every environment in the project is
+// surfaced: an empty prior (import, or a config of `{}`) captures them all,
+// and environments added outside the config show up as drift.
+func projectEnvironmentsFromAPI(ctx context.Context, project *ldapi.Project, prior types.Map) (types.Map, diag.Diagnostics) {
+	if prior.IsNull() {
+		return types.MapNull(environmentObjectType), nil
+	}
+	envItems := []ldapi.Environment{}
+	if project != nil && project.Environments != nil {
+		envItems = project.Environments.Items
+	}
+	return environmentsMapFromAPI(ctx, envItems, prior)
 }
 
 // csaPostFromObject extracts UsingEnvironmentId / UsingMobileKey from a

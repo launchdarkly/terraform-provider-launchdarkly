@@ -21,7 +21,6 @@ import (
 	"sort"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
-	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -82,14 +81,14 @@ var environmentAttrTypes = map[string]attr.Type{
 var environmentObjectType = types.ObjectType{AttrTypes: environmentAttrTypes}
 
 // projectEnvironmentsAttribute returns the nested-environments attribute
-// for the project resource schema: a Required map keyed by environment
-// key, with at least one entry. The map is authoritative — environments
-// absent from it are deleted.
+// for the project resource schema: an Optional map keyed by environment
+// key. When set (including to an empty map) the map is authoritative —
+// environments absent from it are deleted. When omitted (null) the
+// provider does not manage the project's environments at all.
 func projectEnvironmentsAttribute() schema.MapNestedAttribute {
 	return schema.MapNestedAttribute{
-		Required:    true,
-		Validators:  []validator.Map{mapvalidator.SizeAtLeast(1)},
-		Description: "Map of environments that belong to the project, keyed by environment `key`. This is the complete, authoritative set of the project's environments: any environment not present in the map is deleted on apply. Reordering, adding, or removing one environment does not affect the others. A project must have at least one environment.\n\n~> **Warning:** Changing an environment's key, which is the map key, deletes that environment, including its SDK keys and all of its flag targeting, and creates a new one. This is irreversible.\n\nTo manage the project in Terraform but manage its environments elsewhere, such as in the LaunchDarkly UI or with [`launchdarkly_environment`](/docs/providers/launchdarkly/r/environment.html) resources, declare your initial environments and add `lifecycle { ignore_changes = [environments] }`.\n\n-> **Note:** Mixing the use of nested `environments` and `launchdarkly_environment` resources for the same project is not recommended. `launchdarkly_environment` resources should be used together with `ignore_changes` on the project's `environments`, or when the encapsulating project is not managed in Terraform.",
+		Optional:    true,
+		Description: "Map of environments that belong to the project, keyed by environment `key`. When set, this is the complete, authoritative set of the project's environments: any environment not present in the map is deleted on apply, and an empty map (`{}`) means the project has no environments. Reordering, adding, or removing one environment does not affect the others.\n\nOmit `environments` to manage the project's environments with [`launchdarkly_environment`](/docs/providers/launchdarkly/r/environment.html) resources, or outside Terraform. When omitted, the provider does not read, create, or delete any of the project's environments, and a new project is created with no environments. Creating a project with no environments, whether `environments` is omitted or empty, requires a LaunchDarkly instance that allows projects without environments.\n\n~> **Warning:** Changing an environment's key, which is the map key, deletes that environment, including its SDK keys and all of its flag targeting, and creates a new one. This is irreversible.\n\n-> **Note:** Do not manage the same project's environments with both nested `environments` and `launchdarkly_environment` resources. Use `launchdarkly_environment` resources only when the project's `environments` is omitted, or when the project is not managed in Terraform.",
 		NestedObject: schema.NestedAttributeObject{
 			Attributes: map[string]schema.Attribute{
 				KEY: schema.StringAttribute{

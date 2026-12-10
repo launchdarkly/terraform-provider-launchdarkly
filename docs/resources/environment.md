@@ -16,6 +16,13 @@ Provides a LaunchDarkly environment resource.
 ## Example Usage
 
 ```terraform
+# The project omits `environments`, so it leaves its environments to the
+# launchdarkly_environment resources below.
+resource "launchdarkly_project" "example" {
+  key  = "example-project"
+  name = "Example project"
+}
+
 resource "launchdarkly_environment" "staging" {
   name  = "Staging"
   key   = "staging"

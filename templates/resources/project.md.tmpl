@@ -15,6 +15,58 @@ description: |-
 
 {{ .SchemaMarkdown | trimspace }}
 
+## Managing environments with `launchdarkly_environment`
+
+The recommended pattern is to omit `environments` from the project and manage each environment with its own [`launchdarkly_environment`](/docs/providers/launchdarkly/r/environment.html) resource. When `environments` is omitted, the project resource does not read, create, or delete any of the project's environments, so each environment can be added, changed, or removed on its own:
+
+```terraform
+resource "launchdarkly_project" "example" {
+  key  = "example-project"
+  name = "Example project"
+}
+
+resource "launchdarkly_environment" "production" {
+  project_key = launchdarkly_project.example.key
+  key         = "production"
+  name        = "Production"
+  color       = "EEEEEE"
+}
+```
+
+A project that omits `environments` is created with no environments. Creating a project with no environments requires a LaunchDarkly instance that allows projects without environments. On an instance that does not, the create fails and asks you to declare at least one environment. Set `environments = {}` to state explicitly that the project has no environments; unlike omitting the attribute, an empty map is authoritative and deletes any environment the project has.
+
+Do not manage the same project's environments with both nested `environments` and `launchdarkly_environment` resources.
+
+### Migrating from nested `environments`
+
+To move a project's nested environments to `launchdarkly_environment` resources:
+
+1. Remove the `environments` attribute from the `launchdarkly_project` resource.
+2. Add a `launchdarkly_environment` resource for each environment, with the same `key`, `name`, `color`, and other settings it has today.
+3. Add an `import` block for each environment, with the ID `<project_key>/<environment_key>`, so Terraform adopts the existing environment instead of creating a new one.
+4. Run `terraform plan` and confirm that no environment is created or destroyed, then apply.
+
+```terraform
+resource "launchdarkly_project" "example" {
+  key  = "example-project"
+  name = "Example project"
+}
+
+import {
+  to = launchdarkly_environment.production
+  id = "example-project/production"
+}
+
+resource "launchdarkly_environment" "production" {
+  project_key = launchdarkly_project.example.key
+  key         = "production"
+  name        = "Production"
+  color       = "EEEEEE"
+}
+```
+
+Removing the `environments` attribute only changes Terraform state: the provider stops managing the environments and leaves every one of them in place, with its SDK keys and flag targeting. Because no environment is created or deleted, this migration works on any LaunchDarkly instance, including one that does not allow projects without environments. `import` blocks require Terraform 1.5 or later; on older versions, run `terraform import` for each environment instead.
+
 ## Keeping environment keys out of state
 
 By default, each environment's SDK key (`api_key`) and mobile key (`mobile_key`) are stored in plaintext in Terraform state. Marking them `sensitive` only redacts them from CLI output. To keep an environment's keys out of state, set `exclude_keys_from_state = true` on that environment. Changing this setting updates the project in place. It never replaces the environment or rotates its keys.
@@ -53,26 +105,6 @@ Import is supported using the following syntax:
 
 {{ codefile "sh" .ImportFile | trimspace }}
 
-**IMPORTANT:** On import, Terraform saves _all_ of the project's environments to state, keyed by their environment `key`. `environments` is authoritative: on a subsequent apply, any environment that is in state but absent from your configuration is **deleted**, along with its SDK keys and all flag targeting. To manage the project in Terraform but leave its environments to the LaunchDarkly UI, or to [`launchdarkly_environment`](/docs/providers/launchdarkly/r/environment.html) resources, declare your environments and use Terraform's [ignore changes](https://www.terraform.io/docs/language/meta-arguments/lifecycle.html#ignore_changes) lifecycle meta-argument:
-
-```terraform
-resource "launchdarkly_project" "example" {
-  lifecycle {
-    ignore_changes = [environments]
-  }
-  name = "testProject"
-  key  = "example-project"
-  environments = {
-    "production" = {
-      key   = "production"
-      name  = "Production"
-      color = "EEEEEE"
-    }
-  }
-  # after the initial create, environment changes are ignored
-}
-```
+**IMPORTANT:** On import, Terraform saves _all_ of the project's environments to state, keyed by their environment `key`. When your configuration sets `environments`, it is authoritative: on a subsequent apply, any environment that is in state but absent from your configuration is **deleted**, along with its SDK keys and all flag targeting. To leave the project's environments to the LaunchDarkly UI or to [`launchdarkly_environment`](/docs/providers/launchdarkly/r/environment.html) resources, omit `environments` from your configuration. The next apply then drops them from the project's state without deleting any of them.
 
 Because `environments` is a map keyed by environment `key`, reordering, adding, or removing one environment never forces changes to the others, and import is order-independent. Changing an environment's key, which is the map key, deletes the old environment and creates a new one.
-
-**Managing environment resources with Terraform should always be done on the project unless the project is not also managed with Terraform.**
