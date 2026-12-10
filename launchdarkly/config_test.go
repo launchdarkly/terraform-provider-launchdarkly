@@ -1,9 +1,11 @@
 package launchdarkly
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,7 +28,99 @@ func TestNewLDClientConfigWithoutSchemeUsesDefaultScheme(t *testing.T) {
 
 	cfg := newLDClientConfig("127.0.0.1:8080", DEFAULT_HTTP_TIMEOUT_S, APIVersion, standardRetryPolicy)
 	assert.Equal(t, "127.0.0.1:8080", cfg.Host)
-	assert.Equal(t, "", cfg.Scheme)
+	assert.Equal(t, "https", cfg.Scheme)
+}
+
+func TestAPIHostForms(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		apiHost       string
+		wantScheme    string
+		wantHost      string
+		wantCanonical string
+		wantBaseURL   string
+	}{
+		{"app.launchdarkly.com", "https", "app.launchdarkly.com", "app.launchdarkly.com", "https://app.launchdarkly.com"},
+		{"localhost:8090", "https", "localhost:8090", "localhost:8090", "https://localhost:8090"},
+		{"127.0.0.1:8080", "https", "127.0.0.1:8080", "127.0.0.1:8080", "https://127.0.0.1:8080"},
+		{"https://app.launchdarkly.com", "https", "app.launchdarkly.com", "app.launchdarkly.com", "https://app.launchdarkly.com"},
+		{"https://ld.example.com:8443", "https", "ld.example.com:8443", "ld.example.com:8443", "https://ld.example.com:8443"},
+		{"http://localhost:8090", "http", "localhost:8090", "http://localhost:8090", "http://localhost:8090"},
+		{"HTTP://localhost:8090", "http", "localhost:8090", "http://localhost:8090", "http://localhost:8090"},
+		{"http://localhost:8090/", "http", "localhost:8090", "http://localhost:8090", "http://localhost:8090"},
+		{"https://app.launchdarkly.com/", "https", "app.launchdarkly.com", "app.launchdarkly.com", "https://app.launchdarkly.com"},
+		{"localhost:8090/", "https", "localhost:8090", "localhost:8090", "https://localhost:8090"},
+		{"http://localhost:8090/api/v2", "http", "localhost:8090", "http://localhost:8090", "http://localhost:8090"},
+		{"", "https", "app.launchdarkly.com", "app.launchdarkly.com", "https://app.launchdarkly.com"},
+		{"  ", "https", "app.launchdarkly.com", "app.launchdarkly.com", "https://app.launchdarkly.com"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.apiHost, func(t *testing.T) {
+			t.Parallel()
+			scheme, host := parseAPIHost(tt.apiHost)
+			assert.Equal(t, tt.wantScheme, scheme)
+			assert.Equal(t, tt.wantHost, host)
+			assert.Equal(t, tt.wantCanonical, canonicalAPIHost(tt.apiHost))
+			assert.Equal(t, tt.wantBaseURL, apiBaseURL(tt.apiHost))
+			assert.Equal(t, tt.wantBaseURL+"/api/v2/projects/proj", buildProjectURL(tt.apiHost, "proj"))
+			// The canonical form the Client stores must parse back to the same
+			// scheme and host.
+			cScheme, cHost := parseAPIHost(canonicalAPIHost(tt.apiHost))
+			assert.Equal(t, tt.wantScheme, cScheme)
+			assert.Equal(t, tt.wantHost, cHost)
+
+			cfg := newLDClientConfig(tt.apiHost, DEFAULT_HTTP_TIMEOUT_S, APIVersion, standardRetryPolicy)
+			assert.Equal(t, tt.wantScheme, cfg.Scheme)
+			assert.Equal(t, tt.wantHost, cfg.Host)
+		})
+	}
+}
+
+// TestPlainHTTPAPIHost makes real plain-HTTP calls to a local server through
+// both the generated API client and a raw HTTP helper, as a provider pointed
+// at a local LaunchDarkly (api_host = "http://localhost:8090") would.
+func TestPlainHTTPAPIHost(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var paths []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		assert.Equal(t, "test-token", r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/api/v2/projects/proj" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"_id":"p1","key":"proj","name":"Project","tags":[],"includeInSnippetByDefault":false,"_links":{},"requireViewAssociationForNewFlags":true,"requireViewAssociationForNewSegments":false}`))
+	}))
+	t.Cleanup(ts.Close)
+	require.True(t, strings.HasPrefix(ts.URL, "http://"))
+
+	client, err := newClient("test-token", ts.URL, false, DEFAULT_HTTP_TIMEOUT_S, DEFAULT_MAX_CONCURRENCY)
+	require.NoError(t, err)
+	assert.Equal(t, ts.URL, client.apiHost)
+
+	project, _, err := client.ld.ProjectsApi.GetProject(client.ctx, "proj").Execute()
+	require.NoError(t, err)
+	assert.Equal(t, "proj", project.Key)
+
+	settings, err := getProjectViewSettings(context.Background(), client, "proj")
+	require.NoError(t, err)
+	assert.True(t, settings.RequireViewAssociationForNewFlags)
+	assert.False(t, settings.RequireViewAssociationForNewSegments)
+
+	beta, err := client.betaClientFromConfig()
+	require.NoError(t, err)
+	assert.Equal(t, ts.URL, beta.apiHost)
+	assert.Equal(t, "http", beta.ld.GetConfig().Scheme)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"GET /api/v2/projects/proj", "GET /api/v2/projects/proj"}, paths)
 }
 
 func TestNewLDClientConfigSetsDefaultAPIVersionHeaderForStandardClient(t *testing.T) {

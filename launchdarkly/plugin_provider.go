@@ -3,9 +3,7 @@ package launchdarkly
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"os"
-	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -55,7 +53,7 @@ func (p *launchdarklyProvider) Schema(_ context.Context, _ provider.SchemaReques
 			},
 			API_HOST: schema.StringAttribute{
 				Optional:    true,
-				Description: "The LaunchDarkly host address. If this argument is not specified, the default host address is `https://app.launchdarkly.com`",
+				Description: "The LaunchDarkly host address, such as `app.launchdarkly.com` or `https://app.launchdarkly.com`. Requests use HTTPS unless the address starts with `http://`, for example `http://localhost:8090` for a local LaunchDarkly instance. If this argument is not specified, the default host address is `https://app.launchdarkly.com`",
 			},
 			HTTP_TIMEOUT: schema.Int64Attribute{
 				Optional:    true,
@@ -101,10 +99,7 @@ func (p *launchdarklyProvider) Configure(ctx context.Context, req provider.Confi
 		host = data.Host.ValueString()
 	}
 
-	if strings.HasPrefix(host, "http") {
-		u, _ := url.Parse(host)
-		host = u.Host
-	}
+	host = canonicalAPIHost(host)
 
 	httpTimeoutSeconds := int(data.HttpTimeout.ValueInt64())
 	if httpTimeoutSeconds == 0 {

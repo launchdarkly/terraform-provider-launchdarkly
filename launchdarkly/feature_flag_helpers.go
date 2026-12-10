@@ -74,17 +74,7 @@ type FeatureFlagBodyWithViewKeys struct {
 }
 
 func createFeatureFlagWithViewKeys(ctx context.Context, client *Client, projectKey string, body FeatureFlagBodyWithViewKeys) error {
-	host := client.apiHost
-	if host == "" {
-		host = DEFAULT_LAUNCHDARKLY_HOST
-	}
-	var endpoint string
-	if u, err := url.Parse(host); err == nil && u.Scheme != "" {
-		u.Path = fmt.Sprintf("/api/v2/flags/%s", projectKey)
-		endpoint = u.String()
-	} else {
-		endpoint = fmt.Sprintf("https://%s/api/v2/flags/%s", host, projectKey)
-	}
+	endpoint := fmt.Sprintf("%s/api/v2/flags/%s", apiBaseURL(client.apiHost), projectKey)
 
 	jsonData, err := json.Marshal(body)
 	if err != nil {
@@ -203,20 +193,7 @@ func getDependentFlags(ctx context.Context, client *Client, projectKey, flagKey 
 // Returns parsed body on success, plus response status/body for richer
 // diagnostics in callers (especially acceptance tests).
 func fetchDependentFlags(ctx context.Context, client *Client, projectKey, flagKey string) (*ldapi.MultiEnvironmentDependentFlags, int, string, error) {
-	host := client.apiHost
-	if host == "" {
-		host = DEFAULT_LAUNCHDARKLY_HOST
-	}
-
-	escapedProjectKey := url.PathEscape(projectKey)
-	escapedFlagKey := url.PathEscape(flagKey)
-	var endpoint string
-	if u, err := url.Parse(host); err == nil && u.Scheme != "" {
-		u.Path = fmt.Sprintf("/api/v2/flags/%s/%s/dependent-flags", escapedProjectKey, escapedFlagKey)
-		endpoint = u.String()
-	} else {
-		endpoint = fmt.Sprintf("https://%s/api/v2/flags/%s/%s/dependent-flags", host, escapedProjectKey, escapedFlagKey)
-	}
+	endpoint := fmt.Sprintf("%s/api/v2/flags/%s/%s/dependent-flags", apiBaseURL(client.apiHost), url.PathEscape(projectKey), url.PathEscape(flagKey))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {

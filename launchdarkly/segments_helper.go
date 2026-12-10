@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 )
 
 // SegmentBodyWithViewKeys represents the segment creation request body with view_keys support.
@@ -25,18 +24,7 @@ type SegmentBodyWithViewKeys struct {
 // createSegmentWithViewKeys creates a segment using a raw HTTP call to support the viewKeys field.
 // This is necessary because the API client doesn't include viewKeys in SegmentBody.
 func createSegmentWithViewKeys(ctx context.Context, client *Client, projectKey, envKey string, body SegmentBodyWithViewKeys) error {
-	host := client.apiHost
-	if host == "" {
-		host = DEFAULT_LAUNCHDARKLY_HOST
-	}
-
-	var endpoint string
-	if u, err := url.Parse(host); err == nil && u.Scheme != "" {
-		u.Path = fmt.Sprintf("/api/v2/segments/%s/%s", projectKey, envKey)
-		endpoint = u.String()
-	} else {
-		endpoint = fmt.Sprintf("https://%s/api/v2/segments/%s/%s", host, projectKey, envKey)
-	}
+	endpoint := fmt.Sprintf("%s/api/v2/segments/%s/%s", apiBaseURL(client.apiHost), projectKey, envKey)
 
 	jsonData, err := json.Marshal(body)
 	if err != nil {

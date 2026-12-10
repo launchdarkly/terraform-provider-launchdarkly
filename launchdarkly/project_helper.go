@@ -8,25 +8,15 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 
 	ldapi "github.com/launchdarkly/api-client-go/v25"
 )
 
-// buildProjectURL constructs a properly formatted URL for the projects API endpoint.
-// It handles cases where apiHost may or may not include a scheme.
+// buildProjectURL constructs the URL for the projects API endpoint. apiHost
+// may be a bare host, host:port, or include an http:// or https:// scheme
+// (see parseAPIHost).
 func buildProjectURL(apiHost, projectKey string) string {
-	host := apiHost
-	if host == "" {
-		host = DEFAULT_LAUNCHDARKLY_HOST
-	}
-
-	if u, err := url.Parse(host); err == nil && u.Scheme != "" {
-		u.Path = fmt.Sprintf("/api/v2/projects/%s", projectKey)
-		return u.String()
-	}
-
-	return fmt.Sprintf("https://%s/api/v2/projects/%s", host, projectKey)
+	return fmt.Sprintf("%s/api/v2/projects/%s", apiBaseURL(apiHost), projectKey)
 }
 
 // projectExists reports whether a project with the given key exists.

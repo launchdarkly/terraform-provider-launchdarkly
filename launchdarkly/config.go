@@ -100,19 +100,58 @@ func newBetaClient(token string, apiHost string, oauth bool, httpTimeoutSeconds,
 	return baseNewClient(token, apiHost, oauth, httpTimeoutSeconds, "beta", maxConcurrent)
 }
 
+// parseAPIHost splits an api_host value into the scheme and host[:port] to
+// send requests to. An explicit http:// or https:// scheme is honoured, so a
+// local LaunchDarkly at http://localhost:8090 is reached over plain HTTP.
+// Anything without one, a bare host or host:port, uses https. Any path or
+// trailing slash is dropped, and an empty value means the default
+// LaunchDarkly host.
+func parseAPIHost(apiHost string) (scheme, host string) {
+	host = strings.TrimSpace(apiHost)
+	if host == "" {
+		host = DEFAULT_LAUNCHDARKLY_HOST
+	}
+	scheme = "https"
+	lower := strings.ToLower(host)
+	switch {
+	case strings.HasPrefix(lower, "http://"):
+		scheme, host = "http", host[len("http://"):]
+	case strings.HasPrefix(lower, "https://"):
+		host = host[len("https://"):]
+	}
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
+		host = host[:i]
+	}
+	if host == "" {
+		return parseAPIHost("")
+	}
+	return scheme, host
+}
+
+// canonicalAPIHost is the form of api_host the Client stores: the bare
+// host[:port] for https, as the provider has always stored it, and
+// http://host[:port] when plain HTTP was asked for, so the scheme survives
+// into the clients and raw HTTP requests built from it.
+func canonicalAPIHost(apiHost string) string {
+	scheme, host := parseAPIHost(apiHost)
+	if scheme == "http" {
+		return "http://" + host
+	}
+	return host
+}
+
+// apiBaseURL returns scheme://host[:port] for api_host, with no trailing
+// slash, for raw HTTP requests the generated API client cannot make.
+func apiBaseURL(apiHost string) string {
+	scheme, host := parseAPIHost(apiHost)
+	return (&url.URL{Scheme: scheme, Host: host}).String()
+}
+
 func newLDClientConfig(apiHost string, httpTimeoutSeconds int, apiVersion string, retryPolicy retryablehttp.CheckRetry) *ldapi.Configuration {
 	cfg := ldapi.NewConfiguration()
-	if apiHost != "" {
-		parsedHost, err := url.Parse(apiHost)
-		if err == nil && parsedHost.Host != "" {
-			cfg.Host = parsedHost.Host
-			if parsedHost.Scheme != "" {
-				cfg.Scheme = parsedHost.Scheme
-			}
-		} else {
-			cfg.Host = strings.TrimPrefix(strings.TrimPrefix(apiHost, "https://"), "http://")
-		}
-	}
+	// The generated client builds each URL from its default https server and
+	// then overrides the host and scheme with these.
+	cfg.Scheme, cfg.Host = parseAPIHost(apiHost)
 	cfg.DefaultHeader = make(map[string]string)
 	cfg.UserAgent = fmt.Sprintf("launchdarkly-terraform-provider/%s", version)
 	cfg.HTTPClient = newRetryableClient(retryPolicy)
@@ -152,7 +191,7 @@ func baseNewClient(token string, apiHost string, oauth bool, httpTimeoutSeconds 
 
 	return &Client{
 		apiKey:         token,
-		apiHost:        apiHost,
+		apiHost:        canonicalAPIHost(apiHost),
 		ld:             ldapi.NewAPIClient(standardConfig),
 		ld404Retry:     ldapi.NewAPIClient(configWith404Retries),
 		ctx:            ctx,
