@@ -3,6 +3,8 @@ package launchdarkly
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"testing"
 
 	ldapi "github.com/launchdarkly/api-client-go/v25"
@@ -63,6 +65,73 @@ func TestAppendSegmentTargetingOps(t *testing.T) {
 		}
 		if gotPaths["/excluded"] || gotPaths["/includedContexts"] {
 			t.Errorf("empty collections should not emit ops, got %v", gotPaths)
+		}
+	})
+}
+
+// ldapiErrFromServer returns the error the generated API client produces for
+// a 400 response carrying the given message, so classification is tested
+// against the real error shape (message in Body(), status line in Error()).
+func ldapiErrFromServer(t *testing.T, message string) error {
+	t.Helper()
+	client, ts := createTestClientWithServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = fmt.Fprintf(w, `{"code":"invalid_request","message":%q}`, message)
+	})
+	defer ts.Close()
+	_, err := client.ld.EnvironmentsApi.DeleteEnvironment(client.ctx, "proj", "env").Execute()
+	if err == nil {
+		t.Fatal("expected an error from the test server")
+	}
+	return err
+}
+
+func TestZeroEnvironmentErrorClassification(t *testing.T) {
+	zeroInitial := ldapiErrFromServer(t, "You must specify at least one initial environment")
+	lastInProject := ldapiErrFromServer(t, "you cannot remove the last environment from a project")
+	lastInAccount := ldapiErrFromServer(t, "you cannot remove the last environment in an account")
+	unrelated := ldapiErrFromServer(t, "name is required")
+
+	t.Run("zero initial environments unsupported", func(t *testing.T) {
+		if !isZeroEnvironmentProjectsUnsupportedErr(zeroInitial) {
+			t.Fatal("expected the empty-environments rejection to be classified")
+		}
+		for name, err := range map[string]error{"nil": nil, "last in project": lastInProject, "last in account": lastInAccount, "unrelated": unrelated} {
+			if isZeroEnvironmentProjectsUnsupportedErr(err) {
+				t.Fatalf("%s: unexpectedly classified as the empty-environments rejection", name)
+			}
+		}
+	})
+
+	t.Run("last environment in project", func(t *testing.T) {
+		detail := lastEnvironmentDeleteErrDetail(lastInProject, "proj", "env")
+		if !strings.Contains(detail, `last environment in project "proj"`) || !strings.Contains(detail, "does not yet allow projects without environments") {
+			t.Fatalf("unexpected detail: %q", detail)
+		}
+	})
+
+	t.Run("last environment in account", func(t *testing.T) {
+		detail := lastEnvironmentDeleteErrDetail(lastInAccount, "proj", "env")
+		if !strings.Contains(detail, "last environment in this LaunchDarkly account") {
+			t.Fatalf("unexpected detail: %q", detail)
+		}
+		if strings.Contains(detail, "does not yet allow") {
+			t.Fatalf("account-level rejection must not blame instance support: %q", detail)
+		}
+	})
+
+	t.Run("plain error strings", func(t *testing.T) {
+		if !ldapiErrContains(errors.New("400: you cannot remove the last environment in an account"), errMsgLastEnvironmentInAccount) {
+			t.Fatal("expected a plain error string to match")
+		}
+	})
+
+	t.Run("other errors get no detail", func(t *testing.T) {
+		for name, err := range map[string]error{"nil": nil, "zero initial": zeroInitial, "unrelated": unrelated, "plain": errors.New("connection reset")} {
+			if detail := lastEnvironmentDeleteErrDetail(err, "proj", "env"); detail != "" {
+				t.Fatalf("%s: expected no detail, got %q", name, detail)
+			}
 		}
 	})
 }

@@ -2,10 +2,13 @@ package launchdarkly
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	ldapi "github.com/launchdarkly/api-client-go/v25"
@@ -200,7 +203,120 @@ func TestProjectPostFromPlan_OmitsUnsetOptionals(t *testing.T) {
 	require.False(t, diags.HasError(), diags)
 	require.Nil(t, post.Tags)
 	require.Nil(t, post.DefaultClientSideAvailability)
-	require.Nil(t, post.Environments)
+	// environments is the exception: an omitted field makes LaunchDarkly
+	// create its default environments, so a null value is sent as [].
+	require.NotNil(t, post.Environments)
+	require.Empty(t, post.Environments)
+}
+
+// TestProjectPostFromPlan_EmptyEnvironments: both an omitted (null) and an
+// empty environments map serialise as an explicit "environments":[] so the
+// project is created with no environments rather than LaunchDarkly's
+// defaults. The API client drops the field only for a nil slice.
+func TestProjectPostFromPlan_EmptyEnvironments(t *testing.T) {
+	t.Parallel()
+
+	for name, envs := range map[string]types.Map{
+		"null":  types.MapNull(environmentObjectType),
+		"empty": types.MapValueMust(environmentObjectType, map[string]attr.Value{}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			plan := ProjectResourceModel{
+				Key:                           types.StringValue("bare"),
+				Name:                          types.StringValue("Bare"),
+				Tags:                          types.SetNull(types.StringType),
+				DefaultClientSideAvailability: types.ObjectNull(projectCSAAttrTypes),
+				Environments:                  envs,
+			}
+			post, diags := projectPostFromPlan(context.Background(), plan)
+			require.False(t, diags.HasError(), diags)
+			body, err := json.Marshal(post)
+			require.NoError(t, err)
+			require.Contains(t, string(body), `"environments":[]`)
+		})
+	}
+}
+
+func TestRemovedEnvKeys(t *testing.T) {
+	t.Parallel()
+
+	envMap := func(keys ...string) types.Map {
+		els := map[string]attr.Value{}
+		for _, k := range keys {
+			els[k] = testEnvPlanObject(t, k, nil, types.ObjectNull(frameworkApprovalSettingsObjectAttrTypes))
+		}
+		return types.MapValueMust(environmentObjectType, els)
+	}
+
+	tests := []struct {
+		name        string
+		plan, state types.Map
+		want        []string
+	}{
+		{"null plan deletes nothing", types.MapNull(environmentObjectType), envMap("prod", "test"), nil},
+		{"unknown plan deletes nothing", types.MapUnknown(environmentObjectType), envMap("prod", "test"), nil},
+		{"null state", envMap("prod"), types.MapNull(environmentObjectType), nil},
+		{"no change", envMap("prod", "test"), envMap("prod", "test"), nil},
+		{"one removed", envMap("prod"), envMap("prod", "test"), []string{"test"}},
+		{"rename", envMap("staging", "prod"), envMap("prod", "test"), []string{"test"}},
+		{"empty plan removes all, sorted", envMap(), envMap("test", "prod"), []string{"prod", "test"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, removedEnvKeys(tt.plan, tt.state))
+		})
+	}
+}
+
+// TestProjectReadIntoModel_Environments: a null prior environments value
+// (the attribute is omitted, so the environments are unmanaged) stays null
+// on Read even though the project has environments, while an empty prior
+// (import, or `environments = {}`) captures every environment.
+func TestProjectReadIntoModel_Environments(t *testing.T) {
+	t.Parallel()
+
+	client, ts := createTestClientWithServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/projects/proj":
+			_, _ = w.Write([]byte(`{"_id":"p1","key":"proj","name":"Project","tags":[],"includeInSnippetByDefault":false,"_links":{}}`))
+		case "/api/v2/projects/proj/environments":
+			_, _ = w.Write([]byte(`{"totalCount":1,"items":[{"_id":"e1","key":"prod","name":"Production","color":"417505","apiKey":"sdk-1","mobileKey":"mob-1","defaultTtl":0,"secureMode":false,"defaultTrackEvents":false,"requireComments":false,"confirmChanges":false,"tags":[],"critical":false,"_links":{},"_pubnub":{"channel":"c","cipherKey":"k"},"_source":{}}],"_links":{}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	t.Cleanup(ts.Close)
+	r := &ProjectResource{client: client}
+
+	read := func(t *testing.T, prior types.Map) ProjectResourceModel {
+		t.Helper()
+		data := ProjectResourceModel{
+			Key:                           types.StringValue("proj"),
+			Tags:                          types.SetNull(types.StringType),
+			DefaultClientSideAvailability: types.ObjectNull(projectCSAAttrTypes),
+			Environments:                  prior,
+		}
+		var diags diag.Diagnostics
+		r.readIntoModel(context.Background(), "proj", &data, &diags)
+		require.False(t, diags.HasError(), diags)
+		require.Equal(t, "proj", data.ID.ValueString())
+		return data
+	}
+
+	t.Run("null prior stays null", func(t *testing.T) {
+		data := read(t, types.MapNull(environmentObjectType))
+		require.True(t, data.Environments.IsNull(), "expected null environments, got %s", data.Environments)
+	})
+
+	t.Run("empty prior captures every environment", func(t *testing.T) {
+		data := read(t, types.MapValueMust(environmentObjectType, map[string]attr.Value{}))
+		require.False(t, data.Environments.IsNull())
+		require.Contains(t, data.Environments.Elements(), "prod")
+		require.Len(t, data.Environments.Elements(), 1)
+	})
 }
 
 // TestEnvironmentPatchFromModels_FreshlyPosted: an environment that was just

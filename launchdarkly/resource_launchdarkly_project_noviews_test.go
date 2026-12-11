@@ -10,10 +10,10 @@ package launchdarkly
 // provider at it. Everything other than the two gated paths hits real
 // LaunchDarkly, so project/environment CRUD stays realistic.
 //
-// The provider's Configure strips any scheme from api_host and forces https,
-// so the proxy cannot be injected via LAUNCHDARKLY_API_HOST; instead the
-// provider is wrapped and Configure is overridden to build the client against
-// the proxy URL directly.
+// The proxy is a plain-HTTP local server. Rather than pointing the shared
+// LAUNCHDARKLY_API_HOST at it, which would affect every other test in the
+// run, the provider is wrapped and Configure is overridden to build the
+// client against the proxy URL directly.
 
 import (
 	"bytes"

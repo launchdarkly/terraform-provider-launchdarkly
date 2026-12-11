@@ -120,7 +120,7 @@ environments {                 environments = {
                                }
 ```
 
-The map is **authoritative**: an environment removed from the map is deleted on apply, and a project must declare at least one environment. To manage a project in Terraform but its environments elsewhere, add `lifecycle { ignore_changes = [environments] }`.
+When set, the map is **authoritative**: an environment removed from the map is deleted on apply. To manage a project in Terraform but its environments elsewhere, such as with `launchdarkly_environment` resources, omit `environments` from the project. Omitting it never deletes an environment.
 
 ~> **Warning:** Changing an environment's key, which is the map key, deletes that environment, including its SDK keys and all flag targeting, and creates a new one.
 

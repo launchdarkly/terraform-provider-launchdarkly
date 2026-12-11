@@ -73,18 +73,58 @@ func isTimeoutError(err error) bool {
 // permission. See issue #370. Keyed on the message rather than the bare 403
 // so ordinary permission-denied 403s are not misclassified.
 func isApprovalRequiredErr(err error) bool {
+	return ldapiErrContains(err, "approval is required")
+}
+
+// Error messages LaunchDarkly returns (HTTP 400) when a project would be left
+// with no environments. Servers that do not yet allow projects without
+// environments reject both an explicitly empty environments list on project
+// creation and deleting a project's last environment. Every server rejects
+// deleting the last environment in the whole account.
+const (
+	errMsgZeroInitialEnvironments     = "at least one initial environment"
+	errMsgLastEnvironmentInProject    = "you cannot remove the last environment from a project"
+	errMsgLastEnvironmentInAccount    = "you cannot remove the last environment in an account"
+	zeroEnvironmentProjectsSupportTip = "This LaunchDarkly instance does not yet allow projects without environments."
+)
+
+// ldapiErrContains reports whether err carries marker in either the API
+// response body or the error string. The API client returns the response
+// payload via Body(); err.Error() only carries the HTTP status line.
+func ldapiErrContains(err error, marker string) bool {
 	if err == nil {
 		return false
 	}
-	const marker = "approval is required"
-	// The API client returns the response payload via Body(); err.Error() only
-	// carries the HTTP status line, so check the body first.
 	if swaggerErr, ok := err.(*ldapi.GenericOpenAPIError); ok {
 		if strings.Contains(string(swaggerErr.Body()), marker) {
 			return true
 		}
 	}
 	return strings.Contains(err.Error(), marker)
+}
+
+// isZeroEnvironmentProjectsUnsupportedErr reports whether err is the
+// rejection of a project create request with an empty environments list,
+// returned by LaunchDarkly instances that do not allow projects without
+// environments.
+func isZeroEnvironmentProjectsUnsupportedErr(err error) bool {
+	return ldapiErrContains(err, errMsgZeroInitialEnvironments)
+}
+
+// lastEnvironmentDeleteErrDetail returns an actionable explanation when err
+// is LaunchDarkly's rejection of deleting a project's or the account's last
+// environment, and "" for any other error.
+func lastEnvironmentDeleteErrDetail(err error, projectKey, envKey string) string {
+	switch {
+	case ldapiErrContains(err, errMsgLastEnvironmentInAccount):
+		return fmt.Sprintf("Environment %q is the last environment in this LaunchDarkly account, and LaunchDarkly does not allow deleting it. "+
+			"Create another environment, in project %q or any other project, before deleting this one, or keep it.", envKey, projectKey)
+	case ldapiErrContains(err, errMsgLastEnvironmentInProject):
+		return fmt.Sprintf("Environment %q is the last environment in project %q. %s "+
+			"Create another environment in the project before deleting this one, or delete the project instead.", envKey, projectKey, zeroEnvironmentProjectsSupportTip)
+	default:
+		return ""
+	}
 }
 
 func isStatusNotFound(response *http.Response) bool {

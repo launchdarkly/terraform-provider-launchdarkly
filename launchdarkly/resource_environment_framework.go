@@ -329,11 +329,16 @@ func (r *EnvironmentResource) Delete(ctx context.Context, req resource.DeleteReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	projectKey, envKey := data.ProjectKey.ValueString(), data.Key.ValueString()
 	err := r.client.withConcurrency(r.client.ctx, func() error {
-		_, e := r.client.ld.EnvironmentsApi.DeleteEnvironment(r.client.ctx, data.ProjectKey.ValueString(), data.Key.ValueString()).Execute()
+		_, e := r.client.ld.EnvironmentsApi.DeleteEnvironment(r.client.ctx, projectKey, envKey).Execute()
 		return e
 	})
 	if err != nil {
+		if detail := lastEnvironmentDeleteErrDetail(err, projectKey, envKey); detail != "" {
+			resp.Diagnostics.AddError("Failed to delete environment", fmt.Sprintf("%s\n\n%s", detail, handleLdapiErr(err).Error()))
+			return
+		}
 		addLdapiError(&resp.Diagnostics, "Failed to delete environment", err)
 	}
 }
