@@ -15,7 +15,7 @@ import (
 	"strconv"
 	"strings"
 
-	ldapi "github.com/launchdarkly/api-client-go/v25"
+	ldapi "github.com/launchdarkly/api-client-go/v27"
 )
 
 // Variation type identifiers.
