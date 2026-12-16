@@ -651,9 +651,10 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 		// environment's full configurable shape, so a freshly posted
 		// environment only needs approval_settings applied via PATCH.
 		freshlyPosted := isCreate
-		_, inPriorState := stateEnvs[envKey]
+		priorEnv, inPriorState := stateEnvs[envKey]
+		unchanged := inPriorState && environmentUnchangedFromPriorState(priorEnv, env)
 		existsLive := environmentExistsInProject(*project, envKey)
-		if isProjectEnvironmentDeletedOutsideResource(existsLive, inPriorState) {
+		if isProjectEnvironmentDeletedOutsideResource(existsLive, unchanged) {
 			staleEnvKeys = append(staleEnvKeys, envKey)
 			diags.AddWarning(
 				fmt.Sprintf("Environment %q of project %q no longer exists and was not re-created", envKey, projectKey),
@@ -678,6 +679,14 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 				return diags, staleEnvKeys
 			}
 			freshlyPosted = true
+			if inPriorState {
+				diags.AddWarning(
+					fmt.Sprintf("Environment %q of project %q was re-created with new SDK keys", envKey, projectKey),
+					"The environment is in this project's prior state but LaunchDarkly no longer returned it, so it was deleted outside this resource after the plan was made. "+
+						"The plan changed it, so it was created again. Its new SDK keys differ from the planned ones, so Terraform may report that the provider produced an "+
+						"inconsistent result for this environment. The new keys are saved to state and the next plan has no changes for it.",
+				)
+			}
 		}
 		oldEnv, hadOld := stateEnvs[envKey]
 		envPatch, d := environmentPatchFromModels(ctx, oldEnv, hadOld, env, freshlyPosted)
@@ -717,13 +726,35 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 
 // isProjectEnvironmentDeletedOutsideResource reports whether a planned environment must be skipped rather than created.
 //
-// An environment is created only when it is new to this resource: not live and not in prior state, so the plan
-// showed it being added. One that is in prior state but no longer live was deleted outside this resource after
-// refresh, typically by destroying a separate launchdarkly_environment in the same apply while the project uses
-// ignore_changes = [environments] (which makes the planned map equal prior state). The plan showed no create for it,
-// so POSTing it would silently mint new SDK keys and then fail the apply with "inconsistent result after apply".
-func isProjectEnvironmentDeletedOutsideResource(existsLive, inPriorState bool) bool {
-	return !existsLive && inPriorState
+// An environment that is not live is created unless its planned element is unchanged from its prior state element
+// (see environmentUnchangedFromPriorState). Unchanged means it was deleted outside this resource after refresh,
+// typically by destroying a separate launchdarkly_environment in the same apply while the project uses
+// ignore_changes = [environments] (which makes the planned map equal prior state), or by applying with
+// -refresh=false. The plan showed no write for it, so POSTing it would silently mint new SDK keys and then fail the
+// apply with "inconsistent result after apply".
+//
+// When the plan changed the element, for example a config change that moved another environment's settings onto
+// this key, the plan does show it being written, so it is created. A key new to this resource is always created.
+func isProjectEnvironmentDeletedOutsideResource(existsLive, unchangedFromPriorState bool) bool {
+	return !existsLive && unchangedFromPriorState
+}
+
+// environmentUnchangedFromPriorState reports whether a planned nested environment has the same user-configurable
+// values as its prior state element. The computed SDK keys (api_key, mobile_key, client_side_id) are left out: the
+// plan copies them from state, so they say nothing about whether the plan changed the environment.
+// exclude_keys_from_state is left out too: it is never sent to LaunchDarkly, so toggling it does not ask for the
+// environment to be written.
+func environmentUnchangedFromPriorState(prior, planned environmentModel) bool {
+	return prior.Name.Equal(planned.Name) &&
+		prior.Color.Equal(planned.Color) &&
+		prior.DefaultTTL.Equal(planned.DefaultTTL) &&
+		prior.SecureMode.Equal(planned.SecureMode) &&
+		prior.DefaultTrackEvents.Equal(planned.DefaultTrackEvents) &&
+		prior.RequireComments.Equal(planned.RequireComments) &&
+		prior.ConfirmChanges.Equal(planned.ConfirmChanges) &&
+		prior.Critical.Equal(planned.Critical) &&
+		prior.Tags.Equal(planned.Tags) &&
+		prior.ApprovalSettings.Equal(planned.ApprovalSettings)
 }
 
 // keepPlannedEnvironments adds the planned element of each key in keys to the read-back environments map when the
