@@ -2,6 +2,7 @@ package launchdarkly
 
 import (
 	"fmt"
+	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/acctest"
@@ -845,6 +846,89 @@ func TestAccProject_IgnoredEnvironmentDestroyedWithProjectUpdate(t *testing.T) {
 					resource.TestCheckResourceAttr(resourceName, "environments.0.key", "placeholder"),
 					testAccCheckEnvironmentDoesNotExist(projectKey, "separate"),
 				),
+			},
+		},
+	})
+}
+
+const testAccProjectIndexedIgnoredEnvironment = `
+resource "launchdarkly_project" "indexed_ignore" {
+	key  = "%s"
+	name = "indexed ignore project"
+	environments {
+		key   = "dev"
+		name  = "Dev"
+		color = "000000"
+	}
+	environments {
+		key   = "staging"
+		name  = "Staging"
+		color = "111111"
+	}
+	environments {
+		key   = "qa"
+		name  = "QA"
+		color = "222222"
+	}
+	lifecycle {
+		ignore_changes = [environments[1]]
+	}
+}
+`
+
+func testAccCheckEnvironmentExistsInAPI(projectKey, envKey string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		client := testAccProvider.Meta().(*Client)
+		_, _, err := client.ld.EnvironmentsApi.GetEnvironment(client.ctx, projectKey, envKey).Execute()
+		if err != nil {
+			return fmt.Errorf("environment %q in project %q must still exist: %w", envKey, projectKey, err)
+		}
+		return nil
+	}
+}
+
+// With an index-based ignore rule, deleting an environment before the ignored index outside Terraform compacts the
+// refreshed list, so Terraform copies a different environment into the ignored slot and plans a duplicate key.
+// Applying it would delete the still-configured "staging"; the plan must fail and leave every environment alone.
+func TestAccProject_IndexedIgnoreAfterEnvironmentDeletedOutside(t *testing.T) {
+	projectKey := acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum)
+	config := fmt.Sprintf(testAccProjectIndexedIgnoredEnvironment, projectKey)
+	resource.ParallelTest(t, resource.TestCase{
+		PreCheck:     func() { testAccPreCheck(t) },
+		Providers:    testAccProviders,
+		CheckDestroy: testAccCheckProjectDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check:  testAccCheckProjectExists("launchdarkly_project.indexed_ignore"),
+			},
+			{
+				PreConfig: func() {
+					client := testAccProvider.Meta().(*Client)
+					if _, err := client.ld.EnvironmentsApi.DeleteEnvironment(client.ctx, projectKey, "dev").Execute(); err != nil {
+						t.Fatalf("failed to delete environment dev outside Terraform: %v", handleLdapiErr(err))
+					}
+				},
+				Config:      config,
+				ExpectError: regexp.MustCompile(`environment "qa" appears more than once`),
+			},
+			{
+				// Nothing was applied: staging and qa are untouched and dev was not re-created. Check is skipped for
+				// steps that expect an error, so verify through the API before this step's plan, which still fails.
+				PreConfig: func() {
+					for _, check := range []resource.TestCheckFunc{
+						testAccCheckEnvironmentExistsInAPI(projectKey, "staging"),
+						testAccCheckEnvironmentExistsInAPI(projectKey, "qa"),
+						testAccCheckEnvironmentDoesNotExist(projectKey, "dev"),
+					} {
+						if err := check(nil); err != nil {
+							t.Error(err)
+						}
+					}
+				},
+				Config:      config,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`environment "qa" appears more than once`),
 			},
 		},
 	})

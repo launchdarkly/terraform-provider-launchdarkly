@@ -14,6 +14,11 @@ import (
 // We assign a custom diff in cases where the customer has not assigned a default for CSA or IIS in config
 // in order to respect the LD backend defaults and reflect that in our plans
 func customizeProjectDiff(ctx context.Context, diff *schema.ResourceDiff, v interface{}) error {
+	projectKey, _ := diff.Get(KEY).(string)
+	if envKey, dup := duplicateEnvironmentKey(interfaceSliceFromAny(diff.Get(ENVIRONMENTS))); dup {
+		return duplicateEnvironmentKeyError(projectKey, envKey)
+	}
+
 	config := diff.GetRawConfig()
 
 	// Upjet may omit both deprecated IIS/CSA attributes from the embedded schema entirely; skip this
@@ -245,6 +250,36 @@ func buildProjectUpdatePatches(d *schema.ResourceData) []ldapi.PatchOperation {
 	return patch
 }
 
+// duplicateEnvironmentKey returns the first environment key that appears more than once in envs. Empty keys are
+// ignored: at plan time they stand for keys that are not known yet.
+func duplicateEnvironmentKey(envs []interface{}) (string, bool) {
+	seen := make(map[string]bool, len(envs))
+	for _, envKey := range rawEnvironmentConfigsToKeyList(envs) {
+		if envKey == "" {
+			continue
+		}
+		if seen[envKey] {
+			return envKey, true
+		}
+		seen[envKey] = true
+	}
+	return "", false
+}
+
+// duplicateEnvironmentKeyError rejects a plan whose environments list holds the same key twice. Besides a config
+// typo, this happens when ignore_changes targets an environments index (for example environments[1]) and an
+// environment before that index was deleted outside Terraform: refresh removes it from state, the list compacts, and
+// Terraform copies a different environment into the ignored position. Applying such a plan would delete the live
+// environment that was pushed out of the list, so it is refused before anything is sent to LaunchDarkly.
+func duplicateEnvironmentKeyError(projectKey, envKey string) error {
+	return fmt.Errorf("environment %q appears more than once in the planned environments of project %q. "+
+		"If the configuration lists it once, this comes from an index-based ignore_changes rule such as "+
+		"ignore_changes = [environments[1]] after an environment before that index was deleted outside Terraform, "+
+		"which moves a different environment into the ignored position. Nothing was changed, to avoid deleting the "+
+		"wrong environment. Use ignore_changes = [environments], or update the environments in the configuration to "+
+		"match LaunchDarkly", envKey, projectKey)
+}
+
 // projectEnvironmentAction is what resourceProjectUpdate does with one environment from the planned list.
 type projectEnvironmentAction int
 
@@ -298,6 +333,11 @@ func resourceProjectUpdate(ctx context.Context, d *schema.ResourceData, metaRaw 
 	var diags diag.Diagnostics
 	client := metaRaw.(*Client)
 	projectKey := d.Get(KEY).(string)
+
+	// customizeProjectDiff already rejects this at plan time; check again before the first write.
+	if envKey, dup := duplicateEnvironmentKey(getOptionalInterfaceSlice(d, ENVIRONMENTS)); dup {
+		return diag.FromErr(duplicateEnvironmentKeyError(projectKey, envKey))
+	}
 
 	patch := buildProjectUpdatePatches(d)
 

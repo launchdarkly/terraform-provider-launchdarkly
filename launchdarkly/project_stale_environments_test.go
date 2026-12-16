@@ -286,3 +286,56 @@ func TestResourceProjectUpdate_skipsDeleteOfEnvironmentAlreadyGone(t *testing.T)
 	assert.Contains(t, writes, "DELETE /api/v2/projects/"+staleEnvTestProjectKey+"/environments/remove-me")
 	assert.NotContains(t, writes, "DELETE /api/v2/projects/"+staleEnvTestProjectKey+"/environments/gone")
 }
+
+func TestDuplicateEnvironmentKey(t *testing.T) {
+	envs := func(keys ...string) []interface{} {
+		out := make([]interface{}, 0, len(keys))
+		for _, k := range keys {
+			out = append(out, testEnvironmentRaw(k))
+		}
+		return out
+	}
+	tests := []struct {
+		name    string
+		envs    []interface{}
+		wantKey string
+		wantDup bool
+	}{
+		{"distinct keys", envs("dev", "staging", "qa"), "", false},
+		{"duplicate key", envs("dev", "qa", "qa"), "qa", true},
+		{"empty keys are not known yet and never duplicates", envs("", "", "dev"), "", false},
+		{"no environments", nil, "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			key, dup := duplicateEnvironmentKey(tt.envs)
+			assert.Equal(t, tt.wantDup, dup)
+			assert.Equal(t, tt.wantKey, key)
+		})
+	}
+}
+
+// With ignore_changes = [environments[1]] and [dev, staging, qa] in config, deleting dev outside Terraform compacts
+// state to [staging, qa], so Terraform plans [dev, qa, qa]. Applying that would create dev and delete the
+// still-configured staging; the plan must fail instead.
+func TestCustomizeProjectDiff_rejectsDuplicatePlannedEnvironmentKeys(t *testing.T) {
+	cfg := terraform.NewResourceConfigRaw(projectRaw(nil,
+		testEnvironmentRaw("dev"), testEnvironmentRaw("qa"), testEnvironmentRaw("qa")))
+	_, err := resourceProject().Diff(context.Background(), &terraform.InstanceState{}, cfg, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `environment "qa" appears more than once`)
+	assert.Contains(t, err.Error(), "ignore_changes = [environments]")
+}
+
+// Defense in depth: even if a plan with duplicate keys reaches apply, Update sends nothing to LaunchDarkly.
+func TestResourceProjectUpdate_rejectsDuplicateEnvironmentKeysBeforeAnyWrite(t *testing.T) {
+	stub, client := newStaleEnvStub(t, "staging", "qa")
+	d := projectUpdateData(t,
+		projectRaw(nil, testEnvironmentRaw("staging"), testEnvironmentRaw("qa")),
+		projectRaw(nil, testEnvironmentRaw("dev"), testEnvironmentRaw("qa"), testEnvironmentRaw("qa")))
+
+	diags := resourceProjectUpdate(context.Background(), d, client)
+	require.True(t, diags.HasError())
+	assert.Contains(t, diags[0].Summary, `environment "qa" appears more than once`)
+	assert.Empty(t, stub.recordedWrites(), "no project PATCH, environment POST or DELETE")
+}
