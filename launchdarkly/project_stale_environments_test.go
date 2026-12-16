@@ -194,24 +194,83 @@ func TestProjectEnvironmentsForState(t *testing.T) {
 
 func TestPlanProjectEnvironmentAction(t *testing.T) {
 	tests := []struct {
-		name         string
-		envKey       string
-		existsLive   bool
-		inPriorState bool
-		want         projectEnvironmentAction
+		name                    string
+		envKey                  string
+		existsLive              bool
+		unchangedFromPriorState bool
+		want                    projectEnvironmentAction
 	}{
 		{"live env is patched", "a", true, true, projectEnvironmentPatch},
-		{"live env not yet in state is patched (adopted)", "a", true, false, projectEnvironmentPatch},
-		{"env new to config and not live is created", "a", false, false, projectEnvironmentCreate},
-		{"env only in prior state is not re-created", "a", false, true, projectEnvironmentSkip},
+		{"live env changed or not yet in state is patched (adopted)", "a", true, false, projectEnvironmentPatch},
+		{"env new to config, or changed by the plan, and not live is created", "a", false, false, projectEnvironmentCreate},
+		{"env unchanged from prior state and not live is not re-created", "a", false, true, projectEnvironmentSkip},
 		{"empty key is never sent", "", false, true, projectEnvironmentSkip},
 		{"empty key is never sent even if new", "", false, false, projectEnvironmentSkip},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, planProjectEnvironmentAction(tt.envKey, tt.existsLive, tt.inPriorState))
+			assert.Equal(t, tt.want, planProjectEnvironmentAction(tt.envKey, tt.existsLive, tt.unchangedFromPriorState))
 		})
 	}
+}
+
+func TestProjectEnvironmentUnchanged(t *testing.T) {
+	tagSet := func(tags ...string) *schema.Set {
+		s := schema.NewSet(schema.HashString, nil)
+		for _, tag := range tags {
+			s.Add(tag)
+		}
+		return s
+	}
+	approval := func(minApprovals int) []interface{} {
+		return []interface{}{map[string]interface{}{REQUIRED: true, MIN_NUM_APPROVALS: minApprovals, REQUIRED_APPROVAL_TAGS: []interface{}{}}}
+	}
+	base := func() map[string]interface{} {
+		return map[string]interface{}{
+			KEY: "b", NAME: "B", COLOR: "000000", DEFAULT_TTL: 0, SECURE_MODE: false, DEFAULT_TRACK_EVENTS: false,
+			REQUIRE_COMMENTS: false, CONFIRM_CHANGES: false, CRITICAL: false, TAGS: tagSet("x", "y"),
+			APPROVAL_SETTINGS: approval(1),
+			API_KEY:           "sdk-b", MOBILE_KEY: "mob-b", CLIENT_SIDE_ID: "id-b",
+		}
+	}
+	with := func(k string, v interface{}) map[string]interface{} {
+		m := base()
+		m[k] = v
+		return m
+	}
+
+	tests := []struct {
+		name    string
+		planned map[string]interface{}
+		want    bool
+	}{
+		{"identical", base(), true},
+		{"computed SDK keys are not compared", with(API_KEY, ""), true},
+		{"computed mobile key is not compared", with(MOBILE_KEY, "other"), true},
+		{"computed client-side ID is not compared", with(CLIENT_SIDE_ID, "other"), true},
+		{"tags compared as a set", with(TAGS, tagSet("y", "x")), true},
+		{"name", with(NAME, "A"), false},
+		{"color", with(COLOR, "ffffff"), false},
+		{"default_ttl", with(DEFAULT_TTL, 5), false},
+		{"secure_mode", with(SECURE_MODE, true), false},
+		{"default_track_events", with(DEFAULT_TRACK_EVENTS, true), false},
+		{"require_comments", with(REQUIRE_COMMENTS, true), false},
+		{"confirm_changes", with(CONFIRM_CHANGES, true), false},
+		{"critical", with(CRITICAL, true), false},
+		{"tags", with(TAGS, tagSet("x")), false},
+		{"approval_settings", with(APPROVAL_SETTINGS, approval(2)), false},
+		{"approval_settings removed", with(APPROVAL_SETTINGS, []interface{}{}), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, projectEnvironmentUnchanged(base(), tt.planned))
+		})
+	}
+
+	t.Run("unset approval_settings read as nil or empty list are equal", func(t *testing.T) {
+		prior := with(APPROVAL_SETTINGS, nil)
+		assert.True(t, projectEnvironmentUnchanged(prior, with(APPROVAL_SETTINGS, []interface{}{})))
+	})
 }
 
 // Refresh after a separate launchdarkly_environment was destroyed: the stale key, and an all-null element left by
@@ -256,6 +315,67 @@ func TestResourceProjectUpdate_doesNotRecreateEnvironmentsOnlyInPriorState(t *te
 			assert.Equal(t, []string{"keep"}, stateEnvKeys(t, d))
 		})
 	}
+}
+
+// An environment in prior state that is gone from LaunchDarkly is skipped only when the plan left it unchanged. When
+// the config changes it, or moves a different environment onto its key, the plan shows that key being written, so
+// it must be created; skipping it while deleting the old key would lose an environment the plan kept.
+func TestResourceProjectUpdate_createsStaleKeyWhenPlanChangesIt(t *testing.T) {
+	envsPath := "/api/v2/projects/" + staleEnvTestProjectKey + "/environments"
+
+	t.Run("live environment moved onto the stale key", func(t *testing.T) {
+		stub, client := newStaleEnvStub(t, "a")
+		moved := testEnvironmentRaw("a")
+		moved[KEY] = "b"
+		d := projectUpdateData(t,
+			projectRaw(nil, testEnvironmentRaw("a"), testEnvironmentRaw("b")),
+			projectRaw(nil, moved))
+
+		diags := resourceProjectUpdate(context.Background(), d, client)
+		require.False(t, diags.HasError(), "%v", diags)
+
+		writes := stub.recordedWrites()
+		assert.Contains(t, writes, "POST "+envsPath, "b must be created")
+		assert.Contains(t, writes, "DELETE "+envsPath+"/a", "a was removed from config")
+		assert.Empty(t, warningSummaries(diags))
+		assert.Equal(t, []string{"b"}, stateEnvKeys(t, d))
+	})
+
+	t.Run("stale environment changed in config", func(t *testing.T) {
+		stub, client := newStaleEnvStub(t, "keep")
+		changed := testEnvironmentRaw("gone")
+		changed[NAME] = "renamed"
+		d := projectUpdateData(t,
+			projectRaw(nil, testEnvironmentRaw("keep"), testEnvironmentRaw("gone")),
+			projectRaw(nil, testEnvironmentRaw("keep"), changed))
+
+		diags := resourceProjectUpdate(context.Background(), d, client)
+		require.False(t, diags.HasError(), "%v", diags)
+
+		assert.Contains(t, stub.recordedWrites(), "POST "+envsPath)
+		assert.Empty(t, warningSummaries(diags))
+		assert.ElementsMatch(t, []string{"keep", "gone"}, stateEnvKeys(t, d))
+	})
+
+	t.Run("stale environment unchanged while another environment is added", func(t *testing.T) {
+		stub, client := newStaleEnvStub(t, "keep")
+		d := projectUpdateData(t,
+			projectRaw(nil, testEnvironmentRaw("keep"), testEnvironmentRaw("gone")),
+			projectRaw(nil, testEnvironmentRaw("keep"), testEnvironmentRaw("gone"), testEnvironmentRaw("added")))
+
+		diags := resourceProjectUpdate(context.Background(), d, client)
+		require.False(t, diags.HasError(), "%v", diags)
+
+		var posts int
+		for _, w := range stub.recordedWrites() {
+			if w == "POST "+envsPath {
+				posts++
+			}
+		}
+		assert.Equal(t, 1, posts, "only the added environment is created")
+		assert.Len(t, warningSummaries(diags), 1)
+		assert.ElementsMatch(t, []string{"keep", "added"}, stateEnvKeys(t, d))
+	})
 }
 
 // Guard against over-correcting: an environment the plan adds (not live, not in prior state) is still created.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"reflect"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
@@ -291,25 +292,115 @@ const (
 
 // planProjectEnvironmentAction decides how resourceProjectUpdate handles one environment from the planned list.
 //
-// An environment is created only when it is new to this resource: it is not live and not in prior state, so the
-// plan showed it being added. An environment that is in prior state but no longer live was deleted outside this
-// resource after refresh, typically by destroying a separate launchdarkly_environment resource in the same apply
-// while the project uses ignore_changes = [environments]. The plan showed no create for it, so re-creating it
-// would silently mint new SDK keys; it is skipped instead and drops out of state on the read that follows. A
-// later plan adds it back if the config still declares it and environments are not ignored.
+// An environment that is not live is created unless the planned element for its key is unchanged from the prior
+// state element for that key. Unchanged means the environment was deleted outside this resource after refresh,
+// typically by destroying a separate launchdarkly_environment resource in the same apply while the project uses
+// ignore_changes = [environments] (or by applying with -refresh=false). The plan showed no create for it, so
+// re-creating it would silently mint new SDK keys; it is skipped instead and drops out of state on the read that
+// follows. A later plan adds it back if the config still declares it and environments are not ignored.
+//
+// When the planned element differs from the prior one (for example a config change moved another environment onto
+// a key whose environment was deleted outside Terraform), the plan does show that key being written, so it is
+// created. A key new to this resource is always created.
 //
 // An empty key comes only from a broken element that older provider versions left in state; it is never sent to
 // the API.
-func planProjectEnvironmentAction(envKey string, existsLive, inPriorState bool) projectEnvironmentAction {
+func planProjectEnvironmentAction(envKey string, existsLive, unchangedFromPriorState bool) projectEnvironmentAction {
 	switch {
 	case envKey == "":
 		return projectEnvironmentSkip
 	case existsLive:
 		return projectEnvironmentPatch
-	case inPriorState:
+	case unchangedFromPriorState:
 		return projectEnvironmentSkip
 	default:
 		return projectEnvironmentCreate
+	}
+}
+
+// projectEnvironmentConfigurableKeys are the nested environment attributes a user sets. The computed SDK keys
+// (api_key, mobile_key, client_side_id) are left out: they say nothing about whether the plan changed the
+// environment.
+var projectEnvironmentConfigurableKeys = []string{
+	NAME,
+	COLOR,
+	DEFAULT_TTL,
+	SECURE_MODE,
+	DEFAULT_TRACK_EVENTS,
+	REQUIRE_COMMENTS,
+	CONFIRM_CHANGES,
+	CRITICAL,
+	TAGS,
+	APPROVAL_SETTINGS,
+}
+
+// projectEnvironmentUnchanged reports whether a planned nested environment has the same user-configurable values as
+// its prior state element. getEnvironmentUpdatePatches cannot answer this: it emits replace patches for every
+// attribute whether or not it changed.
+func projectEnvironmentUnchanged(prior, planned map[string]interface{}) bool {
+	for _, k := range projectEnvironmentConfigurableKeys {
+		if !schemaValuesEqual(prior[k], planned[k]) {
+			return false
+		}
+	}
+	return true
+}
+
+// schemaValuesEqual compares two values read from SDKv2 ResourceData. *schema.Set values are compared by element
+// hash (reflect.DeepEqual cannot compare them because they hold a hash func), and a nil value equals an empty list,
+// set or map, since an unset nested block can be read back as either.
+func schemaValuesEqual(a, b interface{}) bool {
+	if isEmptySchemaValue(a) && isEmptySchemaValue(b) {
+		return true
+	}
+	switch av := a.(type) {
+	case *schema.Set:
+		bv, ok := b.(*schema.Set)
+		return ok && av.Equal(bv)
+	case []interface{}:
+		bv, ok := b.([]interface{})
+		if !ok || len(av) != len(bv) {
+			return false
+		}
+		for i := range av {
+			if !schemaValuesEqual(av[i], bv[i]) {
+				return false
+			}
+		}
+		return true
+	case map[string]interface{}:
+		bv, ok := b.(map[string]interface{})
+		if !ok {
+			return false
+		}
+		for k := range av {
+			if !schemaValuesEqual(av[k], bv[k]) {
+				return false
+			}
+		}
+		for k := range bv {
+			if _, seen := av[k]; !seen && !schemaValuesEqual(nil, bv[k]) {
+				return false
+			}
+		}
+		return true
+	default:
+		return reflect.DeepEqual(a, b)
+	}
+}
+
+func isEmptySchemaValue(v interface{}) bool {
+	switch tv := v.(type) {
+	case nil:
+		return true
+	case *schema.Set:
+		return tv == nil || tv.Len() == 0
+	case []interface{}:
+		return len(tv) == 0
+	case map[string]interface{}:
+		return len(tv) == 0
+	default:
+		return false
 	}
 }
 
@@ -387,8 +478,9 @@ func resourceProjectUpdate(ctx context.Context, d *schema.ResourceData, metaRaw 
 		envConfig := env.(map[string]interface{})
 		envKey := envConfig[KEY].(string)
 		envConfigsForCompare[envKey] = envConfig
-		_, inPriorState := oldEnvConfigsForCompare[envKey]
-		switch planProjectEnvironmentAction(envKey, environmentExistsInProject(*project, envKey), inPriorState) {
+		priorEnvConfig, inPriorState := oldEnvConfigsForCompare[envKey]
+		unchanged := inPriorState && projectEnvironmentUnchanged(priorEnvConfig, envConfig)
+		switch planProjectEnvironmentAction(envKey, environmentExistsInProject(*project, envKey), unchanged) {
 		case projectEnvironmentSkip:
 			diags = append(diags, skippedProjectEnvironmentWarning(projectKey, envKey))
 			continue
