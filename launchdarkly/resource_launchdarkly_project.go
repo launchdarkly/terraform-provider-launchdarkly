@@ -245,7 +245,57 @@ func buildProjectUpdatePatches(d *schema.ResourceData) []ldapi.PatchOperation {
 	return patch
 }
 
+// projectEnvironmentAction is what resourceProjectUpdate does with one environment from the planned list.
+type projectEnvironmentAction int
+
+const (
+	projectEnvironmentPatch projectEnvironmentAction = iota
+	projectEnvironmentCreate
+	projectEnvironmentSkip
+)
+
+// planProjectEnvironmentAction decides how resourceProjectUpdate handles one environment from the planned list.
+//
+// An environment is created only when it is new to this resource: it is not live and not in prior state, so the
+// plan showed it being added. An environment that is in prior state but no longer live was deleted outside this
+// resource after refresh, typically by destroying a separate launchdarkly_environment resource in the same apply
+// while the project uses ignore_changes = [environments]. The plan showed no create for it, so re-creating it
+// would silently mint new SDK keys; it is skipped instead and drops out of state on the read that follows. A
+// later plan adds it back if the config still declares it and environments are not ignored.
+//
+// An empty key comes only from a broken element that older provider versions left in state; it is never sent to
+// the API.
+func planProjectEnvironmentAction(envKey string, existsLive, inPriorState bool) projectEnvironmentAction {
+	switch {
+	case envKey == "":
+		return projectEnvironmentSkip
+	case existsLive:
+		return projectEnvironmentPatch
+	case inPriorState:
+		return projectEnvironmentSkip
+	default:
+		return projectEnvironmentCreate
+	}
+}
+
+func skippedProjectEnvironmentWarning(projectKey, envKey string) diag.Diagnostic {
+	log.Printf("[WARN] project %q: not creating or updating environment %q, which is in prior state but not in LaunchDarkly", projectKey, envKey)
+	if envKey == "" {
+		return diag.Diagnostic{
+			Severity: diag.Warning,
+			Summary:  fmt.Sprintf("Removed an environment with an empty key from the state of project %q", projectKey),
+			Detail:   "Older provider versions could leave an empty element in a project's environments after an environment was deleted outside the project resource. It was not sent to LaunchDarkly and has been removed from state.",
+		}
+	}
+	return diag.Diagnostic{
+		Severity: diag.Warning,
+		Summary:  fmt.Sprintf("Environment %q of project %q no longer exists and was not re-created", envKey, projectKey),
+		Detail:   "The environment is in this project's prior state but LaunchDarkly no longer returns it, so it was deleted outside this resource (for example by destroying a launchdarkly_environment resource). It has been removed from the project's state. If the configuration still declares it in environments and environments are not in ignore_changes, the next plan will show it being created.",
+	}
+}
+
 func resourceProjectUpdate(ctx context.Context, d *schema.ResourceData, metaRaw interface{}) diag.Diagnostics {
+	var diags diag.Diagnostics
 	client := metaRaw.(*Client)
 	projectKey := d.Get(KEY).(string)
 
@@ -297,9 +347,12 @@ func resourceProjectUpdate(ctx context.Context, d *schema.ResourceData, metaRaw 
 		envConfig := env.(map[string]interface{})
 		envKey := envConfig[KEY].(string)
 		envConfigsForCompare[envKey] = envConfig
-		// Check if the environment already exists. If it does not exist, create it
-		exists := environmentExistsInProject(*project, envKey)
-		if !exists {
+		_, inPriorState := oldEnvConfigsForCompare[envKey]
+		switch planProjectEnvironmentAction(envKey, environmentExistsInProject(*project, envKey), inPriorState) {
+		case projectEnvironmentSkip:
+			diags = append(diags, skippedProjectEnvironmentWarning(projectKey, envKey))
+			continue
+		case projectEnvironmentCreate:
 			envPost := environmentPostFromResourceData(env)
 			var err error
 			err = client.withConcurrency(client.ctx, func() error {
@@ -334,7 +387,9 @@ func resourceProjectUpdate(ctx context.Context, d *schema.ResourceData, metaRaw 
 	for _, env := range oldEnvs {
 		envConfig := env.(map[string]interface{})
 		envKey := envConfig[KEY].(string)
-		if _, persists := envConfigsForCompare[envKey]; !persists {
+		// Skip environments that are already gone (deleted outside this resource, or an empty element left in
+		// state by older provider versions): deleting them would fail with a 404.
+		if _, persists := envConfigsForCompare[envKey]; !persists && environmentExistsInProject(*project, envKey) {
 			err = client.withConcurrency(client.ctx, func() error {
 				_, err = client.ld.EnvironmentsApi.DeleteEnvironment(client.ctx, projectKey, envKey).Execute()
 				return err
@@ -345,7 +400,7 @@ func resourceProjectUpdate(ctx context.Context, d *schema.ResourceData, metaRaw 
 		}
 	}
 
-	return resourceProjectRead(ctx, d, metaRaw)
+	return append(diags, resourceProjectRead(ctx, d, metaRaw)...)
 }
 
 func resourceProjectDelete(ctx context.Context, d *schema.ResourceData, metaRaw interface{}) diag.Diagnostics {

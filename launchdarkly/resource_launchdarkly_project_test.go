@@ -729,3 +729,123 @@ func testAccCheckProjectDestroy(s *terraform.State) error {
 	}
 	return nil
 }
+
+// testAccProjectIgnoredEnvironments is the customer pattern: the project keeps one placeholder nested environment and
+// ignores changes to environments, and other environments are managed as separate launchdarkly_environment
+// resources. The second %s toggles the separate environment resource on and off; the third sets the project tags.
+const testAccProjectIgnoredEnvironments = `
+resource "launchdarkly_project" "ignored_envs" {
+	key  = "%s"
+	name = "ignored environments project"
+	tags = [%s]
+	environments {
+		key   = "placeholder"
+		name  = "Placeholder"
+		color = "000000"
+	}
+	lifecycle {
+		ignore_changes = [environments]
+	}
+}
+%s
+`
+
+const testAccProjectSeparateEnvironment = `
+resource "launchdarkly_environment" "separate" {
+	project_key = launchdarkly_project.ignored_envs.key
+	key         = "separate"
+	name        = "Separate"
+	color       = "AAAAAA"
+}
+`
+
+func testAccProjectIgnoredEnvironmentsConfig(projectKey, tags string, withSeparateEnv bool) string {
+	separate := ""
+	if withSeparateEnv {
+		separate = testAccProjectSeparateEnvironment
+	}
+	return fmt.Sprintf(testAccProjectIgnoredEnvironments, projectKey, tags, separate)
+}
+
+func testAccCheckEnvironmentDoesNotExist(projectKey, envKey string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		client := testAccProvider.Meta().(*Client)
+		_, res, err := client.ld.EnvironmentsApi.GetEnvironment(client.ctx, projectKey, envKey).Execute()
+		if isStatusNotFound(res) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("environment %q in project %q exists, but it was destroyed and must not be re-created", envKey, projectKey)
+	}
+}
+
+// An environment destroyed in its own apply used to leave an all-null element in the project's environments that
+// refresh never cleared. The next project change then failed with `failed to create environment ""`, after the
+// project PATCH had already gone through.
+func TestAccProject_IgnoredEnvironmentDestroyedSeparately(t *testing.T) {
+	projectKey := acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum)
+	resourceName := "launchdarkly_project.ignored_envs"
+	resource.ParallelTest(t, resource.TestCase{
+		PreCheck:     func() { testAccPreCheck(t) },
+		Providers:    testAccProviders,
+		CheckDestroy: testAccCheckProjectDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccProjectIgnoredEnvironmentsConfig(projectKey, `"terraform"`, true),
+				Check:  testAccCheckProjectExists(resourceName),
+			},
+			{
+				// Destroy only the separate environment. The refresh in the plan that follows must drop it from the
+				// project's state instead of keeping an empty element.
+				Config: testAccProjectIgnoredEnvironmentsConfig(projectKey, `"terraform"`, false),
+				Check: resource.ComposeTestCheckFunc(
+					testAccCheckEnvironmentDoesNotExist(projectKey, "separate"),
+				),
+			},
+			{
+				// The next project change must succeed and send no environment with an empty key.
+				Config: testAccProjectIgnoredEnvironmentsConfig(projectKey, `"terraform", "updated"`, false),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "tags.#", "2"),
+					resource.TestCheckResourceAttr(resourceName, "environments.#", "1"),
+					resource.TestCheckResourceAttr(resourceName, "environments.0.key", "placeholder"),
+					testAccCheckEnvironmentDoesNotExist(projectKey, "separate"),
+				),
+			},
+		},
+	})
+}
+
+// Destroying the separate environment and changing the project in one apply used to make the project update POST the
+// just-destroyed environment again from the stale prior-state list, silently re-creating it with new SDK keys.
+func TestAccProject_IgnoredEnvironmentDestroyedWithProjectUpdate(t *testing.T) {
+	projectKey := acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum)
+	resourceName := "launchdarkly_project.ignored_envs"
+	resource.ParallelTest(t, resource.TestCase{
+		PreCheck:     func() { testAccPreCheck(t) },
+		Providers:    testAccProviders,
+		CheckDestroy: testAccCheckProjectDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccProjectIgnoredEnvironmentsConfig(projectKey, `"terraform"`, true),
+				Check:  testAccCheckProjectExists(resourceName),
+			},
+			{
+				// Refresh so the project's state tracks the separate environment, as it does for the customer.
+				Config: testAccProjectIgnoredEnvironmentsConfig(projectKey, `"terraform"`, true),
+				Check:  resource.TestCheckResourceAttr(resourceName, "environments.#", "2"),
+			},
+			{
+				Config: testAccProjectIgnoredEnvironmentsConfig(projectKey, `"terraform", "updated"`, false),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "tags.#", "2"),
+					resource.TestCheckResourceAttr(resourceName, "environments.#", "1"),
+					resource.TestCheckResourceAttr(resourceName, "environments.0.key", "placeholder"),
+					testAccCheckEnvironmentDoesNotExist(projectKey, "separate"),
+				),
+			},
+		},
+	})
+}
