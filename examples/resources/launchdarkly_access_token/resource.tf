@@ -26,3 +26,10 @@ resource "launchdarkly_access_token" "expiring_token" {
   role   = "reader"
   expiry = 1798675200000
 }
+
+# Skip the account's default token expiration on create
+resource "launchdarkly_access_token" "permanent_token" {
+  name          = "Permanent reader token"
+  role          = "reader"
+  never_expires = true
+}
