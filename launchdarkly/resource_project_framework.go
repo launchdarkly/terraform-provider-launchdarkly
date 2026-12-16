@@ -469,7 +469,7 @@ func (r *ProjectResource) Create(ctx context.Context, req resource.CreateRequest
 		log.Printf("[DEBUG] Network timeout when creating project %q. This can happen with 20+ environments. Apply usually still succeeds.\n", projectKey)
 	}
 
-	if d := r.applyProjectUpdates(ctx, projectKey, plan, ProjectResourceModel{}, true); d.HasError() {
+	if d, _ := r.applyProjectUpdates(ctx, projectKey, plan, ProjectResourceModel{}, true); d.HasError() {
 		resp.Diagnostics.Append(d...)
 		r.readIntoModel(ctx, projectKey, &plan, &resp.Diagnostics)
 		plan.ID = types.StringValue(projectKey)
@@ -510,14 +510,24 @@ func (r *ProjectResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	projectKey := plan.Key.ValueString()
 
-	if d := r.applyProjectUpdates(ctx, projectKey, plan, state, false); d.HasError() {
-		resp.Diagnostics.Append(d...)
+	plannedEnvironments := plan.Environments
+	d, staleEnvKeys := r.applyProjectUpdates(ctx, projectKey, plan, state, false)
+	resp.Diagnostics.Append(d...)
+	if d.HasError() {
 		return
 	}
 	r.readIntoModel(ctx, projectKey, &plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// Environments skipped as deleted outside this resource are not in the read-back map. Keep their planned
+	// elements so the new state matches the plan; the next refresh drops them.
+	envs, d := keepPlannedEnvironments(plan.Environments, plannedEnvironments, staleEnvKeys)
+	resp.Diagnostics.Append(d...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	plan.Environments = envs
 	plan.ID = types.StringValue(projectKey)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
@@ -552,9 +562,12 @@ func viewAssociationSettingNeedsPatch(plan, state types.Bool, isCreate bool) boo
 // applyProjectUpdates issues the project-attribute patch (Update only),
 // the view-association patch and the nested-environment reconciliation
 // that follow PostProject. Used by both Create (state empty) and Update
-// paths.
-func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey string, plan, state ProjectResourceModel, isCreate bool) diag.Diagnostics {
+// paths. It also returns the keys of planned environments it skipped because
+// they are in prior state but no longer exist in LaunchDarkly (see
+// isProjectEnvironmentDeletedOutsideResource).
+func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey string, plan, state ProjectResourceModel, isCreate bool) (diag.Diagnostics, []string) {
 	var diags diag.Diagnostics
+	var staleEnvKeys []string
 
 	// name, tags and default_client_side_availability ride on the POST body
 	// at create time (see projectPostFromPlan), so they are only PATCHed on
@@ -564,7 +577,7 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 	if !isCreate {
 		diags.Append(r.patchProjectAttributes(ctx, projectKey, plan, state)...)
 		if diags.HasError() {
-			return diags
+			return diags, staleEnvKeys
 		}
 	}
 
@@ -585,7 +598,7 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 					"then run `terraform untaint` on the resource to keep the project (or let the next apply replace it).", projectKey)
 			}
 			diags.AddError(fmt.Sprintf("failed to update view association settings for project %q: %s", projectKey, err.Error()), detail)
-			return diags
+			return diags, staleEnvKeys
 		}
 	}
 
@@ -597,24 +610,25 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 	// through 0.
 	//
 	// Defensive guard: a null/unknown plan value means environments is not
-	// concrete (e.g. ignore_changes, or still being computed) — NOT "delete
-	// every environment". Skip reconciliation entirely in that case rather
-	// than risk deleting all environments off a non-concrete plan.
+	// concrete (e.g. still being computed) — NOT "delete every environment".
+	// Skip reconciliation entirely in that case rather than risk deleting all
+	// environments off a non-concrete plan. Note that ignore_changes does NOT
+	// land here: Terraform plans the prior state value, which is concrete.
 	if plan.Environments.IsNull() || plan.Environments.IsUnknown() {
-		return diags
+		return diags, staleEnvKeys
 	}
 
 	planEnvs, d := environmentModelsFromMap(ctx, plan.Environments)
 	diags.Append(d...)
 	if diags.HasError() {
-		return diags
+		return diags, staleEnvKeys
 	}
 	stateEnvs := map[string]environmentModel{}
 	if !isCreate {
 		stateEnvs, d = environmentModelsFromMap(ctx, state.Environments)
 		diags.Append(d...)
 		if diags.HasError() {
-			return diags
+			return diags, staleEnvKeys
 		}
 		if stateEnvs == nil {
 			stateEnvs = map[string]environmentModel{}
@@ -624,7 +638,7 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 	project, _, err := getFullProject(r.client, projectKey)
 	if err != nil {
 		diags.AddError(fmt.Sprintf("failed to load project %q before updating environments: %s", projectKey, handleLdapiErr(err).Error()), "")
-		return diags
+		return diags, staleEnvKeys
 	}
 
 	// Pass 1: create missing + patch existing (create-before-delete ordering).
@@ -637,11 +651,23 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 		// environment's full configurable shape, so a freshly posted
 		// environment only needs approval_settings applied via PATCH.
 		freshlyPosted := isCreate
-		if !environmentExistsInProject(*project, envKey) {
+		_, inPriorState := stateEnvs[envKey]
+		existsLive := environmentExistsInProject(*project, envKey)
+		if isProjectEnvironmentDeletedOutsideResource(existsLive, inPriorState) {
+			staleEnvKeys = append(staleEnvKeys, envKey)
+			diags.AddWarning(
+				fmt.Sprintf("Environment %q of project %q no longer exists and was not re-created", envKey, projectKey),
+				"The environment is in this project's prior state but LaunchDarkly no longer returns it, so it was deleted outside this resource "+
+					"(for example by destroying a launchdarkly_environment resource in the same apply). It stays in state until the next refresh removes it. "+
+					"If the configuration still declares it in environments and environments are not in ignore_changes, the next plan will show it being created.",
+			)
+			continue
+		}
+		if !existsLive {
 			envPost, d := environmentPostFromModel(ctx, envKey, env)
 			diags.Append(d...)
 			if diags.HasError() {
-				return diags
+				return diags, staleEnvKeys
 			}
 			err := r.client.withConcurrency(r.client.ctx, func() error {
 				_, _, e := r.client.ld.EnvironmentsApi.PostEnvironment(r.client.ctx, projectKey).EnvironmentPost(envPost).Execute()
@@ -649,7 +675,7 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 			})
 			if err != nil {
 				diags.AddError(fmt.Sprintf("failed to create environment %q in project %q: %s", envKey, projectKey, handleLdapiErr(err).Error()), "")
-				return diags
+				return diags, staleEnvKeys
 			}
 			freshlyPosted = true
 		}
@@ -657,7 +683,7 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 		envPatch, d := environmentPatchFromModels(ctx, oldEnv, hadOld, env, freshlyPosted)
 		diags.Append(d...)
 		if diags.HasError() {
-			return diags
+			return diags, staleEnvKeys
 		}
 		if len(envPatch) == 0 {
 			continue
@@ -668,12 +694,13 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 		})
 		if err != nil {
 			diags.AddError(fmt.Sprintf("failed to update environment %q in project %q: %s", envKey, projectKey, handleLdapiErr(err).Error()), "")
-			return diags
+			return diags, staleEnvKeys
 		}
 	}
 	// Delete environments removed from config
 	for envKey := range stateEnvs {
-		if desired[envKey] {
+		// Already gone (deleted outside this resource): deleting it would 404.
+		if desired[envKey] || !environmentExistsInProject(*project, envKey) {
 			continue
 		}
 		err := r.client.withConcurrency(r.client.ctx, func() error {
@@ -682,10 +709,45 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 		})
 		if err != nil {
 			diags.AddError(fmt.Sprintf("failed to delete environment %q in project %q: %s", envKey, projectKey, handleLdapiErr(err).Error()), "")
-			return diags
+			return diags, staleEnvKeys
 		}
 	}
-	return diags
+	return diags, staleEnvKeys
+}
+
+// isProjectEnvironmentDeletedOutsideResource reports whether a planned environment must be skipped rather than created.
+//
+// An environment is created only when it is new to this resource: not live and not in prior state, so the plan
+// showed it being added. One that is in prior state but no longer live was deleted outside this resource after
+// refresh, typically by destroying a separate launchdarkly_environment in the same apply while the project uses
+// ignore_changes = [environments] (which makes the planned map equal prior state). The plan showed no create for it,
+// so POSTing it would silently mint new SDK keys and then fail the apply with "inconsistent result after apply".
+func isProjectEnvironmentDeletedOutsideResource(existsLive, inPriorState bool) bool {
+	return !existsLive && inPriorState
+}
+
+// keepPlannedEnvironments adds the planned element of each key in keys to the read-back environments map when the
+// read did not return it. Update uses it for environments it skipped as deleted outside the resource: without the
+// planned element the new state would drop a key the plan holds, which Terraform rejects as an inconsistent result.
+// The next refresh, which builds the map from the API only, removes them.
+func keepPlannedEnvironments(read, planned types.Map, keys []string) (types.Map, diag.Diagnostics) {
+	if len(keys) == 0 || planned.IsNull() || planned.IsUnknown() {
+		return read, nil
+	}
+	elements := make(map[string]attr.Value, len(read.Elements())+len(keys))
+	for k, v := range read.Elements() {
+		elements[k] = v
+	}
+	plannedElements := planned.Elements()
+	for _, k := range keys {
+		if _, ok := elements[k]; ok {
+			continue
+		}
+		if v, ok := plannedElements[k]; ok {
+			elements[k] = v
+		}
+	}
+	return types.MapValue(environmentObjectType, elements)
 }
 
 func (r *ProjectResource) readIntoModel(ctx context.Context, projectKey string, data *ProjectResourceModel, diags *diag.Diagnostics) {
