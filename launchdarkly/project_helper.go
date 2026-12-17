@@ -74,32 +74,8 @@ func projectRead(ctx context.Context, d *schema.ResourceData, meta interface{}, 
 	// Only allow nested environments for the launchdarkly_project resource. The dedicated environment data source
 	// should be used if a data source is required for a LaunchDarkly environment
 	if !isDataSource {
-		// Convert the returned environment list to a map so we can lookup each environment by key while preserving the
-		// order defined in the config
-		envMap := environmentsToResourceDataMap(project.Environments.Items)
-
-		// iterate over the environment keys in the order defined by the config and look up the environment returned by
-		// LD's API
-		rawEnvs := getOptionalInterfaceSlice(d, ENVIRONMENTS)
-
-		envConfigKeys := rawEnvironmentConfigsToKeyList(rawEnvs)
-		envAddedMap := make(map[string]bool, len(project.Environments.Items))
-		environments := make([]interface{}, 0, len(envConfigKeys))
-		for _, envKey := range envConfigKeys {
-			environments = append(environments, envMap[envKey])
-			envAddedMap[envKey] = true
-		}
-
-		// Now add all environments that are not specified in the config.
-		// This is required in order to successfully import nested environments because rawEnvs is always an empty slice
-		// durning import, even if nested environments are defined in the config.
-		for _, env := range project.Environments.Items {
-			alreadyAdded := envAddedMap[env.Key]
-			if !alreadyAdded {
-				environments = append(environments, envMap[env.Key])
-				envAddedMap[env.Key] = true
-			}
-		}
+		priorEnvKeys := rawEnvironmentConfigsToKeyList(getOptionalInterfaceSlice(d, ENVIRONMENTS))
+		environments := projectEnvironmentsForState(priorEnvKeys, project.Environments.Items)
 
 		err = d.Set(ENVIRONMENTS, environments)
 		if err != nil {
@@ -140,6 +116,41 @@ func projectRead(ctx context.Context, d *schema.ResourceData, meta interface{}, 
 	}
 
 	return diags
+}
+
+// projectEnvironmentsForState builds the nested environments list that projectRead writes to state.
+//
+// Environments whose keys are already in state come first, in their state order, so plans stay stable. Live
+// environments that state does not track yet follow, in API order. Import relies on this: state holds no
+// environments during import, even when the config defines nested environments.
+//
+// A key that is in state but that the API no longer returns is dropped. That environment was deleted outside this
+// resource, for example by destroying a separate launchdarkly_environment resource. Keeping the key would write an
+// element whose attributes are all null, which refresh never clears and which resourceProjectUpdate would then try
+// to create.
+func projectEnvironmentsForState(priorEnvKeys []string, liveEnvs []ldapi.Environment) []interface{} {
+	envMap := environmentsToResourceDataMap(liveEnvs)
+	envAdded := make(map[string]bool, len(liveEnvs))
+	environments := make([]interface{}, 0, len(liveEnvs))
+	for _, envKey := range priorEnvKeys {
+		envData, live := envMap[envKey]
+		if !live {
+			log.Printf("[WARN] environment %q is in state but no longer exists in LaunchDarkly, removing it from the project's environments", envKey)
+			continue
+		}
+		if envAdded[envKey] {
+			continue
+		}
+		environments = append(environments, envData)
+		envAdded[envKey] = true
+	}
+	for _, env := range liveEnvs {
+		if !envAdded[env.Key] {
+			environments = append(environments, envMap[env.Key])
+			envAdded[env.Key] = true
+		}
+	}
+	return environments
 }
 
 func getFullProject(client *Client, projectKey string) (*ldapi.Project, *http.Response, error) {
