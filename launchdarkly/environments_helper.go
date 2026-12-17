@@ -253,8 +253,10 @@ func environmentToResourceData(env ldapi.Environment) envResourceData {
 func rawEnvironmentConfigsToKeyList(rawEnvs []interface{}) []string {
 	keys := make([]string, 0, len(rawEnvs))
 	for _, rawEnv := range rawEnvs {
-		env := rawEnv.(map[string]interface{})
-		envKey := env[KEY].(string)
+		// A nil element is what an environment deleted outside the project resource used to leave behind; treat it
+		// like an element with an empty key so callers drop it instead of panicking.
+		env, _ := rawEnv.(map[string]interface{})
+		envKey, _ := env[KEY].(string)
 		keys = append(keys, envKey)
 	}
 	return keys
