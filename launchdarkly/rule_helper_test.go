@@ -50,11 +50,22 @@ func TestValidateRuleResourceData(t *testing.T) {
 			errMsg:  "rules: cannot use bucket_by argument with variation, only with rollout_weights",
 		},
 		{
-			name: "invalid - context_kind with variation",
+			// REL-10234: the default "user" context kind is tolerated alongside variation.
+			name: "valid - default user context_kind with variation",
 			ruleMap: map[string]interface{}{
 				ROLLOUT_WEIGHTS: []interface{}{},
 				BUCKET_BY:       "",
 				CONTEXT_KIND:    "user",
+				VARIATION:       1,
+			},
+			wantErr: false,
+		},
+		{
+			name: "invalid - context_kind with variation",
+			ruleMap: map[string]interface{}{
+				ROLLOUT_WEIGHTS: []interface{}{},
+				BUCKET_BY:       "",
+				CONTEXT_KIND:    "account",
 				VARIATION:       1,
 			},
 			wantErr: true,
