@@ -19,6 +19,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	ldapi "github.com/launchdarkly/api-client-go/v25"
 )
 
@@ -469,7 +470,7 @@ func (r *ProjectResource) Create(ctx context.Context, req resource.CreateRequest
 		log.Printf("[DEBUG] Network timeout when creating project %q. This can happen with 20+ environments. Apply usually still succeeds.\n", projectKey)
 	}
 
-	if d := r.applyProjectUpdates(ctx, projectKey, plan, ProjectResourceModel{}, true); d.HasError() {
+	if d, _ := r.applyProjectUpdates(ctx, projectKey, plan, ProjectResourceModel{}, true); d.HasError() {
 		resp.Diagnostics.Append(d...)
 		r.readIntoModel(ctx, projectKey, &plan, &resp.Diagnostics)
 		plan.ID = types.StringValue(projectKey)
@@ -510,14 +511,24 @@ func (r *ProjectResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	projectKey := plan.Key.ValueString()
 
-	if d := r.applyProjectUpdates(ctx, projectKey, plan, state, false); d.HasError() {
-		resp.Diagnostics.Append(d...)
+	plannedEnvironments := plan.Environments
+	d, staleEnvKeys := r.applyProjectUpdates(ctx, projectKey, plan, state, false)
+	resp.Diagnostics.Append(d...)
+	if d.HasError() {
 		return
 	}
 	r.readIntoModel(ctx, projectKey, &plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// Environments skipped as deleted outside this resource are not in the read-back map. Keep their planned
+	// elements so the new state matches the plan; the next refresh drops them.
+	envs, d := keepPlannedEnvironments(ctx, plan.Environments, plannedEnvironments, state.Environments, staleEnvKeys)
+	resp.Diagnostics.Append(d...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	plan.Environments = envs
 	plan.ID = types.StringValue(projectKey)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
@@ -552,9 +563,12 @@ func viewAssociationSettingNeedsPatch(plan, state types.Bool, isCreate bool) boo
 // applyProjectUpdates issues the project-attribute patch (Update only),
 // the view-association patch and the nested-environment reconciliation
 // that follow PostProject. Used by both Create (state empty) and Update
-// paths.
-func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey string, plan, state ProjectResourceModel, isCreate bool) diag.Diagnostics {
+// paths. It also returns the keys of planned environments it skipped because
+// they are in prior state but no longer exist in LaunchDarkly (see
+// isProjectEnvironmentDeletedOutsideResource).
+func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey string, plan, state ProjectResourceModel, isCreate bool) (diag.Diagnostics, []string) {
 	var diags diag.Diagnostics
+	var staleEnvKeys []string
 
 	// name, tags and default_client_side_availability ride on the POST body
 	// at create time (see projectPostFromPlan), so they are only PATCHed on
@@ -564,7 +578,7 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 	if !isCreate {
 		diags.Append(r.patchProjectAttributes(ctx, projectKey, plan, state)...)
 		if diags.HasError() {
-			return diags
+			return diags, staleEnvKeys
 		}
 	}
 
@@ -585,7 +599,7 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 					"then run `terraform untaint` on the resource to keep the project (or let the next apply replace it).", projectKey)
 			}
 			diags.AddError(fmt.Sprintf("failed to update view association settings for project %q: %s", projectKey, err.Error()), detail)
-			return diags
+			return diags, staleEnvKeys
 		}
 	}
 
@@ -597,24 +611,25 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 	// through 0.
 	//
 	// Defensive guard: a null/unknown plan value means environments is not
-	// concrete (e.g. ignore_changes, or still being computed) — NOT "delete
-	// every environment". Skip reconciliation entirely in that case rather
-	// than risk deleting all environments off a non-concrete plan.
+	// concrete (e.g. still being computed) — NOT "delete every environment".
+	// Skip reconciliation entirely in that case rather than risk deleting all
+	// environments off a non-concrete plan. Note that ignore_changes does NOT
+	// land here: Terraform plans the prior state value, which is concrete.
 	if plan.Environments.IsNull() || plan.Environments.IsUnknown() {
-		return diags
+		return diags, staleEnvKeys
 	}
 
 	planEnvs, d := environmentModelsFromMap(ctx, plan.Environments)
 	diags.Append(d...)
 	if diags.HasError() {
-		return diags
+		return diags, staleEnvKeys
 	}
 	stateEnvs := map[string]environmentModel{}
 	if !isCreate {
 		stateEnvs, d = environmentModelsFromMap(ctx, state.Environments)
 		diags.Append(d...)
 		if diags.HasError() {
-			return diags
+			return diags, staleEnvKeys
 		}
 		if stateEnvs == nil {
 			stateEnvs = map[string]environmentModel{}
@@ -624,7 +639,7 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 	project, _, err := getFullProject(r.client, projectKey)
 	if err != nil {
 		diags.AddError(fmt.Sprintf("failed to load project %q before updating environments: %s", projectKey, handleLdapiErr(err).Error()), "")
-		return diags
+		return diags, staleEnvKeys
 	}
 
 	// Pass 1: create missing + patch existing (create-before-delete ordering).
@@ -637,11 +652,24 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 		// environment's full configurable shape, so a freshly posted
 		// environment only needs approval_settings applied via PATCH.
 		freshlyPosted := isCreate
-		if !environmentExistsInProject(*project, envKey) {
+		priorEnv, inPriorState := stateEnvs[envKey]
+		unchanged := inPriorState && environmentUnchangedFromPriorState(priorEnv, env)
+		existsLive := environmentExistsInProject(*project, envKey)
+		if isProjectEnvironmentDeletedOutsideResource(existsLive, unchanged) {
+			staleEnvKeys = append(staleEnvKeys, envKey)
+			diags.AddWarning(
+				fmt.Sprintf("Environment %q of project %q no longer exists and was not re-created", envKey, projectKey),
+				"The environment is in this project's prior state but LaunchDarkly no longer returns it, so it was deleted outside this resource "+
+					"(for example by destroying a launchdarkly_environment resource in the same apply). It stays in state until the next refresh removes it. "+
+					"If the configuration still declares it in environments and environments are not in ignore_changes, the next plan will show it being created.",
+			)
+			continue
+		}
+		if !existsLive {
 			envPost, d := environmentPostFromModel(ctx, envKey, env)
 			diags.Append(d...)
 			if diags.HasError() {
-				return diags
+				return diags, staleEnvKeys
 			}
 			err := r.client.withConcurrency(r.client.ctx, func() error {
 				_, _, e := r.client.ld.EnvironmentsApi.PostEnvironment(r.client.ctx, projectKey).EnvironmentPost(envPost).Execute()
@@ -649,15 +677,23 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 			})
 			if err != nil {
 				diags.AddError(fmt.Sprintf("failed to create environment %q in project %q: %s", envKey, projectKey, handleLdapiErr(err).Error()), "")
-				return diags
+				return diags, staleEnvKeys
 			}
 			freshlyPosted = true
+			if inPriorState {
+				diags.AddWarning(
+					fmt.Sprintf("Environment %q of project %q was re-created with new SDK keys", envKey, projectKey),
+					"The environment is in this project's prior state but LaunchDarkly no longer returned it, so it was deleted outside this resource after the plan was made. "+
+						"The plan changed it, so it was created again. Its new SDK keys differ from the planned ones, so Terraform may report that the provider produced an "+
+						"inconsistent result for this environment. The new keys are saved to state and the next plan has no changes for it.",
+				)
+			}
 		}
 		oldEnv, hadOld := stateEnvs[envKey]
 		envPatch, d := environmentPatchFromModels(ctx, oldEnv, hadOld, env, freshlyPosted)
 		diags.Append(d...)
 		if diags.HasError() {
-			return diags
+			return diags, staleEnvKeys
 		}
 		if len(envPatch) == 0 {
 			continue
@@ -668,12 +704,13 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 		})
 		if err != nil {
 			diags.AddError(fmt.Sprintf("failed to update environment %q in project %q: %s", envKey, projectKey, handleLdapiErr(err).Error()), "")
-			return diags
+			return diags, staleEnvKeys
 		}
 	}
 	// Delete environments removed from config
 	for envKey := range stateEnvs {
-		if desired[envKey] {
+		// Already gone (deleted outside this resource): deleting it would 404.
+		if desired[envKey] || !environmentExistsInProject(*project, envKey) {
 			continue
 		}
 		err := r.client.withConcurrency(r.client.ctx, func() error {
@@ -682,10 +719,162 @@ func (r *ProjectResource) applyProjectUpdates(ctx context.Context, projectKey st
 		})
 		if err != nil {
 			diags.AddError(fmt.Sprintf("failed to delete environment %q in project %q: %s", envKey, projectKey, handleLdapiErr(err).Error()), "")
-			return diags
+			return diags, staleEnvKeys
 		}
 	}
-	return diags
+	return diags, staleEnvKeys
+}
+
+// isProjectEnvironmentDeletedOutsideResource reports whether a planned environment must be skipped rather than created.
+//
+// An environment that is not live is created unless its planned element is unchanged from its prior state element
+// (see environmentUnchangedFromPriorState). Unchanged means it was deleted outside this resource after refresh,
+// typically by destroying a separate launchdarkly_environment in the same apply while the project uses
+// ignore_changes = [environments] (which makes the planned map equal prior state), or by applying with
+// -refresh=false. The plan showed no write for it, so POSTing it would silently mint new SDK keys and then fail the
+// apply with "inconsistent result after apply".
+//
+// When the plan changed the element, for example a config change that moved another environment's settings onto
+// this key, the plan does show it being written, so it is created. A key new to this resource is always created.
+func isProjectEnvironmentDeletedOutsideResource(existsLive, unchangedFromPriorState bool) bool {
+	return !existsLive && unchangedFromPriorState
+}
+
+// environmentUnchangedFromPriorState reports whether a planned nested environment has the same user-configurable
+// values as its prior state element. The computed SDK keys (api_key, mobile_key, client_side_id) are left out: the
+// plan copies them from state, so they say nothing about whether the plan changed the environment.
+// exclude_keys_from_state is left out too: it is never sent to LaunchDarkly, so toggling it does not ask for the
+// environment to be written.
+//
+// A planned value that is unknown counts as unchanged (see plannedValueUnchanged).
+func environmentUnchangedFromPriorState(prior, planned environmentModel) bool {
+	return plannedValueUnchanged(prior.Name, planned.Name) &&
+		plannedValueUnchanged(prior.Color, planned.Color) &&
+		plannedValueUnchanged(prior.DefaultTTL, planned.DefaultTTL) &&
+		plannedValueUnchanged(prior.SecureMode, planned.SecureMode) &&
+		plannedValueUnchanged(prior.DefaultTrackEvents, planned.DefaultTrackEvents) &&
+		plannedValueUnchanged(prior.RequireComments, planned.RequireComments) &&
+		plannedValueUnchanged(prior.ConfirmChanges, planned.ConfirmChanges) &&
+		plannedValueUnchanged(prior.Critical, planned.Critical) &&
+		plannedValueUnchanged(prior.Tags, planned.Tags) &&
+		plannedValueUnchanged(prior.ApprovalSettings, planned.ApprovalSettings)
+}
+
+// plannedValueUnchanged reports whether a planned value asks for the same thing as its prior state value.
+//
+// An unknown planned value counts as unchanged. When environments is planned from config (no ignore_changes) and
+// the resource has any other change, the framework marks every Optional+Computed attribute the config omits as
+// unknown, for example approval_settings.service_kind, service_config and required_approval_tags. Those unknowns
+// mean "whatever the API returns", not a change the user asked for; treating them as a change would re-create an
+// environment that was deleted outside this resource. Objects are compared attribute by attribute so one unknown
+// attribute does not make the whole object differ.
+func plannedValueUnchanged(prior, planned attr.Value) bool {
+	if planned == nil || planned.IsUnknown() {
+		return true
+	}
+	plannedObj, ok := planned.(basetypes.ObjectValue)
+	if !ok || plannedObj.IsNull() {
+		return planned.Equal(prior)
+	}
+	priorObj, ok := prior.(basetypes.ObjectValue)
+	if !ok || priorObj.IsNull() || priorObj.IsUnknown() {
+		return false
+	}
+	priorAttrs := priorObj.Attributes()
+	for name, plannedAttr := range plannedObj.Attributes() {
+		if !plannedValueUnchanged(priorAttrs[name], plannedAttr) {
+			return false
+		}
+	}
+	return true
+}
+
+// keepPlannedEnvironments adds the planned element of each key in keys to the read-back environments map when the
+// read did not return it. Update uses it for environments it skipped as deleted outside the resource: without the
+// planned element the new state would drop a key the plan holds, which Terraform rejects as an inconsistent result.
+// The next refresh, which builds the map from the API only, removes them.
+//
+// State must not hold unknown values, and a planned element can have some: api_key and mobile_key after
+// exclude_keys_from_state is turned off, or Optional+Computed attributes the config omits. Each unknown is replaced
+// by the prior state value when that is known, and by null otherwise (see knownValueForState). Either satisfies the
+// plan, because an unknown planned value accepts any result.
+func keepPlannedEnvironments(ctx context.Context, read, planned, prior types.Map, keys []string) (types.Map, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if len(keys) == 0 || planned.IsNull() || planned.IsUnknown() {
+		return read, diags
+	}
+	elements := make(map[string]attr.Value, len(read.Elements())+len(keys))
+	for k, v := range read.Elements() {
+		elements[k] = v
+	}
+	plannedElements := planned.Elements()
+	var priorElements map[string]attr.Value
+	if !prior.IsNull() && !prior.IsUnknown() {
+		priorElements = prior.Elements()
+	}
+	for _, k := range keys {
+		if _, ok := elements[k]; ok {
+			continue
+		}
+		if v, ok := plannedElements[k]; ok {
+			known, d := knownValueForState(ctx, v, priorElements[k])
+			diags.Append(d...)
+			if d.HasError() {
+				return read, diags
+			}
+			elements[k] = known
+		}
+	}
+	out, d := types.MapValue(environmentObjectType, elements)
+	diags.Append(d...)
+	return out, diags
+}
+
+// knownValueForState returns planned with every unknown value replaced by a known one, so it can be written to
+// state. An unknown is replaced by the prior state value at the same position when that value is known and has the
+// same type, and by null otherwise. Objects are resolved attribute by attribute; any other value that is not fully
+// known is replaced as a whole.
+func knownValueForState(ctx context.Context, planned, prior attr.Value) (attr.Value, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if plannedObj, ok := planned.(basetypes.ObjectValue); ok && !plannedObj.IsNull() && !plannedObj.IsUnknown() {
+		var priorAttrs map[string]attr.Value
+		if priorObj, ok := prior.(basetypes.ObjectValue); ok && !priorObj.IsNull() && !priorObj.IsUnknown() {
+			priorAttrs = priorObj.Attributes()
+		}
+		attrs := make(map[string]attr.Value, len(plannedObj.Attributes()))
+		for name, plannedAttr := range plannedObj.Attributes() {
+			known, d := knownValueForState(ctx, plannedAttr, priorAttrs[name])
+			diags.Append(d...)
+			attrs[name] = known
+		}
+		if diags.HasError() {
+			return planned, diags
+		}
+		out, d := types.ObjectValue(plannedObj.AttributeTypes(ctx), attrs)
+		diags.Append(d...)
+		return out, diags
+	}
+
+	tfValue, err := planned.ToTerraformValue(ctx)
+	if err != nil {
+		diags.AddError("failed to read a planned environment value", err.Error())
+		return planned, diags
+	}
+	if tfValue.IsFullyKnown() {
+		return planned, diags
+	}
+	plannedType := planned.Type(ctx)
+	if prior != nil && plannedType.Equal(prior.Type(ctx)) {
+		if priorTF, err := prior.ToTerraformValue(ctx); err == nil && priorTF.IsFullyKnown() {
+			return prior, diags
+		}
+	}
+	null, err := plannedType.ValueFromTerraform(ctx, tftypes.NewValue(plannedType.TerraformType(ctx), nil))
+	if err != nil {
+		diags.AddError("failed to build a null environment value", err.Error())
+		return planned, diags
+	}
+	return null, diags
 }
 
 func (r *ProjectResource) readIntoModel(ctx context.Context, projectKey string, data *ProjectResourceModel, diags *diag.Diagnostics) {
