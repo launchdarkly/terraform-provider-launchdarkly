@@ -2,6 +2,13 @@
 
 All notable changes to the LaunchDarkly Terraform Provider will be documented in this file. This project adheres to [Semantic Versioning](http://semver.org).
 
+## [2.30.5](https://github.com/launchdarkly/terraform-provider-launchdarkly/compare/v2.30.4...v2.30.5) (2026-12-17)
+
+
+### Bug Fixes
+
+* stop launchdarkly_project keeping and re-creating environments deleted outside it ([#594](https://github.com/launchdarkly/terraform-provider-launchdarkly/issues/594)) ([6ec3b7a](https://github.com/launchdarkly/terraform-provider-launchdarkly/commit/6ec3b7ae751eab693e30a429a5353c990c8fc25f))
+
 ## [2.30.4](https://github.com/launchdarkly/terraform-provider-launchdarkly/compare/v2.30.3...v2.30.4) (2026-08-20)
 
 
