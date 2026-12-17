@@ -106,6 +106,8 @@ func TestEnvironmentToResourceData(t *testing.T) {
 						REQUIRED:                   true,
 						SERVICE_KIND:               "launchdarkly",
 						SERVICE_CONFIG:             map[string]interface{}(nil),
+						// approvalSettingsToResourceData passes the API's *bool through; unset reads back as nil.
+						AUTO_APPLY_APPROVED_CHANGES: (*bool)(nil),
 					},
 				},
 			},
