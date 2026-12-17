@@ -2,6 +2,19 @@
 
 All notable changes to the LaunchDarkly Terraform Provider will be documented in this file. This project adheres to [Semantic Versioning](http://semver.org).
 
+## [3.5.0](https://github.com/launchdarkly/terraform-provider-launchdarkly/compare/v3.4.0...v3.5.0) (2026-12-17)
+
+
+### Features
+
+* **REL-17246:** add expiry attribute to access token resource ([#587](https://github.com/launchdarkly/terraform-provider-launchdarkly/issues/587)) ([45bc43b](https://github.com/launchdarkly/terraform-provider-launchdarkly/commit/45bc43ba80e6e1c3e1fa48ce55ad401e749b198c))
+
+
+### Bug Fixes
+
+* paginate IP allowlist entry reads so entries past the first page aren't dropped from state ([#595](https://github.com/launchdarkly/terraform-provider-launchdarkly/issues/595)) ([8427b9b](https://github.com/launchdarkly/terraform-provider-launchdarkly/commit/8427b9b67ea6d67516a64f279c6ef76c9bb93ce4))
+* stop launchdarkly_project re-creating environments destroyed in the same apply ([#597](https://github.com/launchdarkly/terraform-provider-launchdarkly/issues/597)) ([caff9b9](https://github.com/launchdarkly/terraform-provider-launchdarkly/commit/caff9b92e8380b05ca0dba8d1a1ed6fcd593a650))
+
 ## [3.4.0](https://github.com/launchdarkly/terraform-provider-launchdarkly/compare/v3.3.0...v3.4.0) (2026-12-03)
 
 
