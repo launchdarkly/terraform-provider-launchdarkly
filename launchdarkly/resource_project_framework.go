@@ -19,6 +19,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	ldapi "github.com/launchdarkly/api-client-go/v25"
 )
 
@@ -522,7 +523,7 @@ func (r *ProjectResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	// Environments skipped as deleted outside this resource are not in the read-back map. Keep their planned
 	// elements so the new state matches the plan; the next refresh drops them.
-	envs, d := keepPlannedEnvironments(plan.Environments, plannedEnvironments, staleEnvKeys)
+	envs, d := keepPlannedEnvironments(ctx, plan.Environments, plannedEnvironments, state.Environments, staleEnvKeys)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -744,41 +745,136 @@ func isProjectEnvironmentDeletedOutsideResource(existsLive, unchangedFromPriorSt
 // plan copies them from state, so they say nothing about whether the plan changed the environment.
 // exclude_keys_from_state is left out too: it is never sent to LaunchDarkly, so toggling it does not ask for the
 // environment to be written.
+//
+// A planned value that is unknown counts as unchanged (see plannedValueUnchanged).
 func environmentUnchangedFromPriorState(prior, planned environmentModel) bool {
-	return prior.Name.Equal(planned.Name) &&
-		prior.Color.Equal(planned.Color) &&
-		prior.DefaultTTL.Equal(planned.DefaultTTL) &&
-		prior.SecureMode.Equal(planned.SecureMode) &&
-		prior.DefaultTrackEvents.Equal(planned.DefaultTrackEvents) &&
-		prior.RequireComments.Equal(planned.RequireComments) &&
-		prior.ConfirmChanges.Equal(planned.ConfirmChanges) &&
-		prior.Critical.Equal(planned.Critical) &&
-		prior.Tags.Equal(planned.Tags) &&
-		prior.ApprovalSettings.Equal(planned.ApprovalSettings)
+	return plannedValueUnchanged(prior.Name, planned.Name) &&
+		plannedValueUnchanged(prior.Color, planned.Color) &&
+		plannedValueUnchanged(prior.DefaultTTL, planned.DefaultTTL) &&
+		plannedValueUnchanged(prior.SecureMode, planned.SecureMode) &&
+		plannedValueUnchanged(prior.DefaultTrackEvents, planned.DefaultTrackEvents) &&
+		plannedValueUnchanged(prior.RequireComments, planned.RequireComments) &&
+		plannedValueUnchanged(prior.ConfirmChanges, planned.ConfirmChanges) &&
+		plannedValueUnchanged(prior.Critical, planned.Critical) &&
+		plannedValueUnchanged(prior.Tags, planned.Tags) &&
+		plannedValueUnchanged(prior.ApprovalSettings, planned.ApprovalSettings)
+}
+
+// plannedValueUnchanged reports whether a planned value asks for the same thing as its prior state value.
+//
+// An unknown planned value counts as unchanged. When environments is planned from config (no ignore_changes) and
+// the resource has any other change, the framework marks every Optional+Computed attribute the config omits as
+// unknown, for example approval_settings.service_kind, service_config and required_approval_tags. Those unknowns
+// mean "whatever the API returns", not a change the user asked for; treating them as a change would re-create an
+// environment that was deleted outside this resource. Objects are compared attribute by attribute so one unknown
+// attribute does not make the whole object differ.
+func plannedValueUnchanged(prior, planned attr.Value) bool {
+	if planned == nil || planned.IsUnknown() {
+		return true
+	}
+	plannedObj, ok := planned.(basetypes.ObjectValue)
+	if !ok || plannedObj.IsNull() {
+		return planned.Equal(prior)
+	}
+	priorObj, ok := prior.(basetypes.ObjectValue)
+	if !ok || priorObj.IsNull() || priorObj.IsUnknown() {
+		return false
+	}
+	priorAttrs := priorObj.Attributes()
+	for name, plannedAttr := range plannedObj.Attributes() {
+		if !plannedValueUnchanged(priorAttrs[name], plannedAttr) {
+			return false
+		}
+	}
+	return true
 }
 
 // keepPlannedEnvironments adds the planned element of each key in keys to the read-back environments map when the
 // read did not return it. Update uses it for environments it skipped as deleted outside the resource: without the
 // planned element the new state would drop a key the plan holds, which Terraform rejects as an inconsistent result.
 // The next refresh, which builds the map from the API only, removes them.
-func keepPlannedEnvironments(read, planned types.Map, keys []string) (types.Map, diag.Diagnostics) {
+//
+// State must not hold unknown values, and a planned element can have some: api_key and mobile_key after
+// exclude_keys_from_state is turned off, or Optional+Computed attributes the config omits. Each unknown is replaced
+// by the prior state value when that is known, and by null otherwise (see knownValueForState). Either satisfies the
+// plan, because an unknown planned value accepts any result.
+func keepPlannedEnvironments(ctx context.Context, read, planned, prior types.Map, keys []string) (types.Map, diag.Diagnostics) {
+	var diags diag.Diagnostics
 	if len(keys) == 0 || planned.IsNull() || planned.IsUnknown() {
-		return read, nil
+		return read, diags
 	}
 	elements := make(map[string]attr.Value, len(read.Elements())+len(keys))
 	for k, v := range read.Elements() {
 		elements[k] = v
 	}
 	plannedElements := planned.Elements()
+	var priorElements map[string]attr.Value
+	if !prior.IsNull() && !prior.IsUnknown() {
+		priorElements = prior.Elements()
+	}
 	for _, k := range keys {
 		if _, ok := elements[k]; ok {
 			continue
 		}
 		if v, ok := plannedElements[k]; ok {
-			elements[k] = v
+			known, d := knownValueForState(ctx, v, priorElements[k])
+			diags.Append(d...)
+			if d.HasError() {
+				return read, diags
+			}
+			elements[k] = known
 		}
 	}
-	return types.MapValue(environmentObjectType, elements)
+	out, d := types.MapValue(environmentObjectType, elements)
+	diags.Append(d...)
+	return out, diags
+}
+
+// knownValueForState returns planned with every unknown value replaced by a known one, so it can be written to
+// state. An unknown is replaced by the prior state value at the same position when that value is known and has the
+// same type, and by null otherwise. Objects are resolved attribute by attribute; any other value that is not fully
+// known is replaced as a whole.
+func knownValueForState(ctx context.Context, planned, prior attr.Value) (attr.Value, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if plannedObj, ok := planned.(basetypes.ObjectValue); ok && !plannedObj.IsNull() && !plannedObj.IsUnknown() {
+		var priorAttrs map[string]attr.Value
+		if priorObj, ok := prior.(basetypes.ObjectValue); ok && !priorObj.IsNull() && !priorObj.IsUnknown() {
+			priorAttrs = priorObj.Attributes()
+		}
+		attrs := make(map[string]attr.Value, len(plannedObj.Attributes()))
+		for name, plannedAttr := range plannedObj.Attributes() {
+			known, d := knownValueForState(ctx, plannedAttr, priorAttrs[name])
+			diags.Append(d...)
+			attrs[name] = known
+		}
+		if diags.HasError() {
+			return planned, diags
+		}
+		out, d := types.ObjectValue(plannedObj.AttributeTypes(ctx), attrs)
+		diags.Append(d...)
+		return out, diags
+	}
+
+	tfValue, err := planned.ToTerraformValue(ctx)
+	if err != nil {
+		diags.AddError("failed to read a planned environment value", err.Error())
+		return planned, diags
+	}
+	if tfValue.IsFullyKnown() {
+		return planned, diags
+	}
+	plannedType := planned.Type(ctx)
+	if prior != nil && plannedType.Equal(prior.Type(ctx)) {
+		if priorTF, err := prior.ToTerraformValue(ctx); err == nil && priorTF.IsFullyKnown() {
+			return prior, diags
+		}
+	}
+	null, err := plannedType.ValueFromTerraform(ctx, tftypes.NewValue(plannedType.TerraformType(ctx), nil))
+	if err != nil {
+		diags.AddError("failed to build a null environment value", err.Error())
+		return planned, diags
+	}
+	return null, diags
 }
 
 func (r *ProjectResource) readIntoModel(ctx context.Context, projectKey string, data *ProjectResourceModel, diags *diag.Diagnostics) {

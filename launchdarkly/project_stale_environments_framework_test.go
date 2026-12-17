@@ -339,11 +339,117 @@ func TestKeepPlannedEnvironments(t *testing.T) {
 	read := testProjectModel(t, nil, "keep").Environments
 	planned := testProjectModel(t, nil, "keep", "gone").Environments
 
-	got, diags := keepPlannedEnvironments(read, planned, []string{"gone"})
+	got, diags := keepPlannedEnvironments(context.Background(), read, planned, planned, []string{"gone"})
 	require.False(t, diags.HasError(), "%v", diags)
 	assert.True(t, got.Equal(planned), "new state must equal the plan")
 
-	same, diags := keepPlannedEnvironments(read, planned, nil)
+	same, diags := keepPlannedEnvironments(context.Background(), read, planned, planned, nil)
 	require.False(t, diags.HasError(), "%v", diags)
 	assert.True(t, same.Equal(read), "no skipped keys leaves the read-back map unchanged")
+}
+
+func withApprovalAttrs(t *testing.T, approval types.Object, overrides map[string]attr.Value) types.Object {
+	t.Helper()
+	attrs := approval.Attributes()
+	out := make(map[string]attr.Value, len(attrs))
+	for k, a := range attrs {
+		out[k] = a
+	}
+	for k, v := range overrides {
+		out[k] = v
+	}
+	return types.ObjectValueMust(frameworkApprovalSettingsObjectAttrTypes, out)
+}
+
+// When environments is planned from config and the project has another change, the framework marks the
+// Optional+Computed attributes the config omits as unknown. Those must not read as a change, or an environment
+// deleted outside the resource is re-created.
+func TestEnvironmentUnchangedFromPriorState_unknownPlannedValues(t *testing.T) {
+	t.Parallel()
+	prior := withEnvAttr(t, testStateEnvObject(t, "b"), APPROVAL_SETTINGS, testApprovalSettingsObject())
+	unknownComputed := map[string]attr.Value{
+		REQUIRED_APPROVAL_TAGS: types.ListUnknown(types.StringType),
+		SERVICE_KIND:           types.StringUnknown(),
+		SERVICE_CONFIG:         types.MapUnknown(types.StringType),
+	}
+
+	t.Run("unknown computed approval attributes are unchanged", func(t *testing.T) {
+		planned := withEnvAttr(t, prior, APPROVAL_SETTINGS, withApprovalAttrs(t, testApprovalSettingsObject(), unknownComputed))
+		assert.True(t, environmentUnchangedFromPriorState(testEnvModel(t, prior), testEnvModel(t, planned)))
+	})
+	t.Run("a known approval attribute that differs is still a change", func(t *testing.T) {
+		overrides := map[string]attr.Value{MIN_NUM_APPROVALS: types.Int64Value(5)}
+		for k, v := range unknownComputed {
+			overrides[k] = v
+		}
+		planned := withEnvAttr(t, prior, APPROVAL_SETTINGS, withApprovalAttrs(t, testApprovalSettingsObject(), overrides))
+		assert.False(t, environmentUnchangedFromPriorState(testEnvModel(t, prior), testEnvModel(t, planned)))
+	})
+	t.Run("wholly unknown approval_settings is unchanged", func(t *testing.T) {
+		planned := withEnvAttr(t, prior, APPROVAL_SETTINGS, types.ObjectUnknown(frameworkApprovalSettingsObjectAttrTypes))
+		assert.True(t, environmentUnchangedFromPriorState(testEnvModel(t, prior), testEnvModel(t, planned)))
+	})
+	t.Run("approval_settings added where prior had none is a change", func(t *testing.T) {
+		noApproval := testStateEnvObject(t, "b")
+		planned := withEnvAttr(t, noApproval, APPROVAL_SETTINGS, withApprovalAttrs(t, testApprovalSettingsObject(), unknownComputed))
+		assert.False(t, environmentUnchangedFromPriorState(testEnvModel(t, noApproval), testEnvModel(t, planned)))
+	})
+	t.Run("approval_settings removed is a change", func(t *testing.T) {
+		planned := withEnvAttr(t, prior, APPROVAL_SETTINGS, types.ObjectNull(frameworkApprovalSettingsObjectAttrTypes))
+		assert.False(t, environmentUnchangedFromPriorState(testEnvModel(t, prior), testEnvModel(t, planned)))
+	})
+}
+
+// A skipped environment's planned element can hold unknowns: api_key and mobile_key after exclude_keys_from_state is
+// turned off (state held null), and omitted Optional+Computed attributes. State must not hold unknown values.
+func TestKeepPlannedEnvironments_resolvesUnknownPlannedValues(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	priorGone := testStateEnvObject(t, "gone")
+	priorGone = withEnvAttr(t, priorGone, EXCLUDE_KEYS_FROM_STATE, types.BoolValue(true))
+	priorGone = withEnvAttr(t, priorGone, API_KEY, types.StringNull())
+	priorGone = withEnvAttr(t, priorGone, MOBILE_KEY, types.StringNull())
+	priorGone = withEnvAttr(t, priorGone, APPROVAL_SETTINGS, testApprovalSettingsObject())
+
+	plannedGone := withEnvAttr(t, priorGone, EXCLUDE_KEYS_FROM_STATE, types.BoolValue(false))
+	plannedGone = withEnvAttr(t, plannedGone, API_KEY, types.StringUnknown())
+	plannedGone = withEnvAttr(t, plannedGone, MOBILE_KEY, types.StringUnknown())
+	plannedGone = withEnvAttr(t, plannedGone, APPROVAL_SETTINGS, withApprovalAttrs(t, testApprovalSettingsObject(), map[string]attr.Value{
+		SERVICE_KIND:   types.StringUnknown(),
+		SERVICE_CONFIG: types.MapUnknown(types.StringType),
+	}))
+
+	keep := testStateEnvObject(t, "keep")
+	read := types.MapValueMust(environmentObjectType, map[string]attr.Value{"keep": keep})
+	prior := types.MapValueMust(environmentObjectType, map[string]attr.Value{"keep": keep, "gone": priorGone})
+	planned := types.MapValueMust(environmentObjectType, map[string]attr.Value{"keep": keep, "gone": plannedGone})
+
+	got, diags := keepPlannedEnvironments(ctx, read, planned, prior, []string{"gone"})
+	require.False(t, diags.HasError(), "%v", diags)
+
+	tfValue, err := got.ToTerraformValue(ctx)
+	require.NoError(t, err)
+	assert.True(t, tfValue.IsFullyKnown(), "state must not hold unknown values")
+
+	gone := got.Elements()["gone"].(basetypes.ObjectValue).Attributes()
+	assert.True(t, gone[API_KEY].IsNull(), "unknown api_key with null prior resolves to null")
+	assert.True(t, gone[MOBILE_KEY].IsNull(), "unknown mobile_key with null prior resolves to null")
+	assert.True(t, gone[EXCLUDE_KEYS_FROM_STATE].Equal(types.BoolValue(false)), "known planned values are kept")
+	assert.True(t, gone[CLIENT_SIDE_ID].Equal(types.StringValue("id-gone")), "known planned values are kept")
+
+	priorApproval := priorGone.Attributes()[APPROVAL_SETTINGS].(basetypes.ObjectValue).Attributes()
+	gotApproval := gone[APPROVAL_SETTINGS].(basetypes.ObjectValue).Attributes()
+	assert.True(t, gotApproval[SERVICE_KIND].Equal(priorApproval[SERVICE_KIND]), "unknown nested value takes the known prior value")
+	assert.True(t, gotApproval[SERVICE_CONFIG].Equal(priorApproval[SERVICE_CONFIG]), "unknown nested value takes the known prior value")
+
+	t.Run("unknown with no prior element resolves to null", func(t *testing.T) {
+		got, diags := keepPlannedEnvironments(ctx, read, planned, types.MapNull(environmentObjectType), []string{"gone"})
+		require.False(t, diags.HasError(), "%v", diags)
+		tfValue, err := got.ToTerraformValue(ctx)
+		require.NoError(t, err)
+		assert.True(t, tfValue.IsFullyKnown())
+		approval := got.Elements()["gone"].(basetypes.ObjectValue).Attributes()[APPROVAL_SETTINGS].(basetypes.ObjectValue).Attributes()
+		assert.True(t, approval[SERVICE_KIND].IsNull())
+	})
 }
