@@ -299,12 +299,12 @@ func (r *IPAllowlistEntryResource) ImportState(ctx context.Context, req resource
 }
 
 func (r *IPAllowlistEntryResource) readIntoModel(id string, data *IPAllowlistEntryResourceModel, diags *diag.Diagnostics) {
-	allowlist, err := getIpAllowlist(r.client)
+	entries, err := listIpAllowlistEntries(r.client)
 	if err != nil {
 		diags.AddError("Failed to read IP allowlist", err.Error())
 		return
 	}
-	entry := findIpAllowlistEntryByID(allowlist.Entries, id)
+	entry := findIpAllowlistEntryByID(entries, id)
 	if entry == nil {
 		data.ID = types.StringNull()
 		return

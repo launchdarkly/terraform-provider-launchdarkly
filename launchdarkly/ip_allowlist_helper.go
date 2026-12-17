@@ -40,16 +40,41 @@ func getIpAllowlist(client *Client) (*ldapi.IpAllowlistResponse, error) {
 	if err != nil {
 		return nil, err
 	}
+	return getIpAllowlistPage(beta, beta.ld.IPAllowlistBetaApi.GetIpAllowlist(beta.ctx))
+}
 
+func getIpAllowlistPage(beta *Client, req ldapi.ApiGetIpAllowlistRequest) (*ldapi.IpAllowlistResponse, error) {
 	var result *ldapi.IpAllowlistResponse
-	err = beta.withConcurrency(beta.ctx, func() error {
-		result, _, err = beta.ld.IPAllowlistBetaApi.GetIpAllowlist(beta.ctx).Execute()
+	err := beta.withConcurrency(beta.ctx, func() error {
+		var err error
+		result, _, err = req.Execute()
 		return err
 	})
 	if err != nil {
 		return nil, handleLdapiErr(err)
 	}
 	return result, nil
+}
+
+func listIpAllowlistEntries(client *Client) ([]ldapi.IpAllowlistEntryResponse, error) {
+	const pageSize = 100
+	beta, err := ipAllowlistBetaClient(client)
+	if err != nil {
+		return nil, err
+	}
+
+	var entries []ldapi.IpAllowlistEntryResponse
+	for {
+		req := beta.ld.IPAllowlistBetaApi.GetIpAllowlist(beta.ctx).Limit(pageSize).Offset(int32(len(entries)))
+		page, err := getIpAllowlistPage(beta, req)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, page.Entries...)
+		if page.TotalCount == nil || len(page.Entries) == 0 || len(entries) >= int(*page.TotalCount) {
+			return entries, nil
+		}
+	}
 }
 
 func createIpAllowlistEntry(client *Client, ipAddress string, description *string) (*ldapi.IpAllowlistEntryResponse, error) {
