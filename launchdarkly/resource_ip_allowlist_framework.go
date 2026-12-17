@@ -299,17 +299,19 @@ func (r *IPAllowlistEntryResource) ImportState(ctx context.Context, req resource
 }
 
 func (r *IPAllowlistEntryResource) readIntoModel(id string, data *IPAllowlistEntryResourceModel, diags *diag.Diagnostics) {
-	allowlist, err := getIpAllowlist(r.client)
-	if err != nil {
-		diags.AddError("Failed to read IP allowlist", err.Error())
-		return
+	// Concurrent writes can shift offsets and hide an entry during one scan.
+	for range 2 {
+		entries, err := listIpAllowlistEntries(r.client)
+		if err != nil {
+			diags.AddError("Failed to read IP allowlist", err.Error())
+			return
+		}
+		if entry := findIpAllowlistEntryByID(entries, id); entry != nil {
+			data.ID = types.StringValue(entry.Id)
+			data.IPAddress = types.StringValue(entry.IpAddress)
+			data.Description = stringValueFromPointer(entry.Description)
+			return
+		}
 	}
-	entry := findIpAllowlistEntryByID(allowlist.Entries, id)
-	if entry == nil {
-		data.ID = types.StringNull()
-		return
-	}
-	data.ID = types.StringValue(entry.Id)
-	data.IPAddress = types.StringValue(entry.IpAddress)
-	data.Description = stringValueFromPointer(entry.Description)
+	data.ID = types.StringNull()
 }

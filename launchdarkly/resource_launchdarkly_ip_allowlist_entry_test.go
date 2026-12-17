@@ -171,11 +171,11 @@ func testAccCheckIpAllowlistEntryExists(resourceName string) resource.TestCheckF
 			return fmt.Errorf("IP allowlist entry ID is not set")
 		}
 		client := mustTestAccClient()
-		allowlist, err := getIpAllowlist(client)
+		entries, err := listIpAllowlistEntries(client)
 		if err != nil {
 			return fmt.Errorf("error getting IP allowlist: %s", err)
 		}
-		if findIpAllowlistEntryByID(allowlist.Entries, rs.Primary.ID) == nil {
+		if findIpAllowlistEntryByID(entries, rs.Primary.ID) == nil {
 			return fmt.Errorf("IP allowlist entry %s not found", rs.Primary.ID)
 		}
 		return nil

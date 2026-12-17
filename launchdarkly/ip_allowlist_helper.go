@@ -40,16 +40,58 @@ func getIpAllowlist(client *Client) (*ldapi.IpAllowlistResponse, error) {
 	if err != nil {
 		return nil, err
 	}
+	return getIpAllowlistPage(beta, beta.ld.IPAllowlistBetaApi.GetIpAllowlist(beta.ctx))
+}
 
+func getIpAllowlistPage(beta *Client, req ldapi.ApiGetIpAllowlistRequest) (*ldapi.IpAllowlistResponse, error) {
 	var result *ldapi.IpAllowlistResponse
-	err = beta.withConcurrency(beta.ctx, func() error {
-		result, _, err = beta.ld.IPAllowlistBetaApi.GetIpAllowlist(beta.ctx).Execute()
+	err := beta.withConcurrency(beta.ctx, func() error {
+		var err error
+		result, _, err = req.Execute()
 		return err
 	})
 	if err != nil {
 		return nil, handleLdapiErr(err)
 	}
 	return result, nil
+}
+
+func listIpAllowlistEntries(client *Client) ([]ldapi.IpAllowlistEntryResponse, error) {
+	const pageSize = 100
+	beta, err := ipAllowlistBetaClient(client)
+	if err != nil {
+		return nil, err
+	}
+
+	var entries []ldapi.IpAllowlistEntryResponse
+	seen := make(map[string]struct{})
+	var offset int32
+	for {
+		req := beta.ld.IPAllowlistBetaApi.GetIpAllowlist(beta.ctx).Limit(pageSize).Offset(offset)
+		page, err := getIpAllowlistPage(beta, req)
+		if err != nil {
+			return nil, err
+		}
+		previousLen := len(entries)
+		for _, entry := range page.Entries {
+			if _, ok := seen[entry.Id]; !ok {
+				seen[entry.Id] = struct{}{}
+				entries = append(entries, entry)
+			}
+		}
+		if len(page.Entries) == 0 {
+			return entries, nil
+		}
+		offset += int32(len(page.Entries))
+		if page.TotalCount != nil {
+			if offset >= *page.TotalCount {
+				return entries, nil
+			}
+		} else if len(page.Entries) != pageSize || len(entries) == previousLen {
+			// The flag-off API ignores pagination and may repeat the entire list.
+			return entries, nil
+		}
+	}
 }
 
 func createIpAllowlistEntry(client *Client, ipAddress string, description *string) (*ldapi.IpAllowlistEntryResponse, error) {
