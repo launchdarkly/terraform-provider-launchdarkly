@@ -64,14 +64,31 @@ func listIpAllowlistEntries(client *Client) ([]ldapi.IpAllowlistEntryResponse, e
 	}
 
 	var entries []ldapi.IpAllowlistEntryResponse
+	seen := make(map[string]struct{})
+	var offset int32
 	for {
-		req := beta.ld.IPAllowlistBetaApi.GetIpAllowlist(beta.ctx).Limit(pageSize).Offset(int32(len(entries)))
+		req := beta.ld.IPAllowlistBetaApi.GetIpAllowlist(beta.ctx).Limit(pageSize).Offset(offset)
 		page, err := getIpAllowlistPage(beta, req)
 		if err != nil {
 			return nil, err
 		}
-		entries = append(entries, page.Entries...)
-		if page.TotalCount == nil || len(page.Entries) == 0 || len(entries) >= int(*page.TotalCount) {
+		previousLen := len(entries)
+		for _, entry := range page.Entries {
+			if _, ok := seen[entry.Id]; !ok {
+				seen[entry.Id] = struct{}{}
+				entries = append(entries, entry)
+			}
+		}
+		if len(page.Entries) == 0 {
+			return entries, nil
+		}
+		offset += int32(len(page.Entries))
+		if page.TotalCount != nil {
+			if offset >= *page.TotalCount {
+				return entries, nil
+			}
+		} else if len(page.Entries) != pageSize || len(entries) == previousLen {
+			// The flag-off API ignores pagination and may repeat the entire list.
 			return entries, nil
 		}
 	}

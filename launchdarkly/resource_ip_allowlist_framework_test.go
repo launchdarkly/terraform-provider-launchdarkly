@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -27,14 +28,26 @@ func TestIPAllowlistEntryReadPagination(t *testing.T) {
 	}
 	oldest := entries[len(entries)-1]
 
-	for _, paginated := range []bool{true, false} {
-		t.Run(fmt.Sprintf("paginated=%t", paginated), func(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		paginated  bool
+		totalCount bool
+		shift      bool
+		listings   int32
+	}{
+		{name: "with total count", paginated: true, totalCount: true, listings: 1},
+		{name: "unpaginated", listings: 1},
+		{name: "without total count", paginated: true, listings: 1},
+		{name: "entries shift between pages", paginated: true, totalCount: true, shift: true, listings: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var listings atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == "/api/v2/account/ip-allowlist":
 					result := ldapi.NewIpAllowlistResponse(false, false, entries)
-					if paginated {
+					if tc.paginated {
 						limit, offset := 20, 0
 						if raw := r.URL.Query().Get("limit"); raw != "" {
 							limit, _ = strconv.Atoi(raw)
@@ -47,8 +60,20 @@ func TestIPAllowlistEntryReadPagination(t *testing.T) {
 							w.WriteHeader(http.StatusBadRequest)
 							return
 						}
-						result.SetTotalCount(entryCount)
-						result.Entries = entries[offset:min(offset+limit, len(entries))]
+						if tc.totalCount {
+							result.SetTotalCount(entryCount)
+						}
+						if offset == 0 {
+							listings.Add(1)
+						}
+						end := min(offset+limit, len(entries))
+						if tc.shift && listings.Load() == 1 && offset > 0 {
+							offset--
+							end--
+						}
+						result.Entries = entries[offset:end]
+					} else {
+						listings.Add(1)
 					}
 					if err := json.NewEncoder(w).Encode(result); err != nil {
 						t.Error(err)
@@ -94,6 +119,7 @@ func TestIPAllowlistEntryReadPagination(t *testing.T) {
 			var refreshed IPAllowlistEntryResourceModel
 			require.Empty(t, readResp.State.Get(ctx, &refreshed))
 			require.Equal(t, model, refreshed)
+			require.Equal(t, tc.listings, listings.Load())
 		})
 	}
 }
