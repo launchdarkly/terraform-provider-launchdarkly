@@ -308,8 +308,11 @@ func (teamMemberRoleOrCustomRolesValidator) ValidateResource(ctx context.Context
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	roleSet := !data.Role.IsNull() && !data.Role.IsUnknown() && data.Role.ValueString() != ""
-	customRolesSet := !data.CustomRoles.IsNull() && !data.CustomRoles.IsUnknown() && len(data.CustomRoles.Elements()) > 0
+	if data.Role.IsUnknown() || data.CustomRoles.IsUnknown() {
+		return
+	}
+	roleSet := !data.Role.IsNull() && data.Role.ValueString() != ""
+	customRolesSet := !data.CustomRoles.IsNull() && len(data.CustomRoles.Elements()) > 0
 	if !roleSet && !customRolesSet {
 		resp.Diagnostics.AddError(
 			"Missing required attribute",
