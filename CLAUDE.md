@@ -33,7 +33,7 @@ CI gate at `.github/workflows/test.yml`: build + lint (`golangci-lint v2.12.2`) 
 
 ### Client (`launchdarkly/config.go`)
 
-`newClient` builds **two** `ldapi.APIClient` instances against `github.com/launchdarkly/api-client-go/v22`:
+`newClient` builds **two** `ldapi.APIClient` instances against `github.com/launchdarkly/api-client-go/v27`:
 
 - `client.ld` — standard retry policy.
 - `client.ld404Retry` — *also* retries 404s with exponential backoff. Use **sparingly** (a 404 normally means deletion). Tracked under `sc-218015`.

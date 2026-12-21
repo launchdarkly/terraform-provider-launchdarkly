@@ -127,6 +127,7 @@ const (
 	NAME                                      = "name"
 	NAME_IN_GROUP                             = "name_in_group"
 	NEGATE                                    = "negate"
+	NEVER_EXPIRES                             = "never_expires"
 	NOT_ACTIONS                               = "not_actions"
 	NOT_RESOURCES                             = "not_resources"
 	OFF_VARIATION                             = "off_variation"

@@ -2,6 +2,7 @@ package launchdarkly
 
 import (
 	"fmt"
+	"regexp"
 	"testing"
 	"time"
 
@@ -95,6 +96,21 @@ resource "launchdarkly_access_token" "test" {
 	name = "Access token - %s"
 	role = "reader"
 	expiry = %d
+}
+`
+	testAccAccessTokenWithNeverExpires = `
+resource "launchdarkly_access_token" "test" {
+	name = "Access token - %s"
+	role = "reader"
+	never_expires = true
+}
+`
+	testAccAccessTokenExpiryAndNeverExpiresConflict = `
+resource "launchdarkly_access_token" "test" {
+	name = "Access token - %s"
+	role = "reader"
+	expiry = %d
+	never_expires = true
 }
 `
 )
@@ -287,6 +303,46 @@ func TestAccAccessToken_Expiry(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr(resourceName, EXPIRY, fmt.Sprintf("%d", laterExpiry)),
 				),
+			},
+		},
+	})
+}
+
+func TestAccAccessToken_NeverExpires(t *testing.T) {
+	name := acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum)
+	resourceName := "launchdarkly_access_token.test"
+	resource.ParallelTest(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+		},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckAccessTokenDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(testAccAccessTokenWithNeverExpires, name),
+				Check: resource.ComposeTestCheckFunc(
+					testAccCheckAccessTokenExists(resourceName),
+					resource.TestCheckResourceAttr(resourceName, NEVER_EXPIRES, "true"),
+					resource.TestCheckNoResourceAttr(resourceName, EXPIRY),
+				),
+			},
+		},
+	})
+}
+
+func TestAccAccessToken_ExpiryAndNeverExpiresConflict(t *testing.T) {
+	name := acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum)
+	expiry := time.Now().Add(24 * time.Hour).UnixMilli()
+	resource.ParallelTest(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+		},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckAccessTokenDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config:      fmt.Sprintf(testAccAccessTokenExpiryAndNeverExpiresConflict, name, expiry),
+				ExpectError: regexp.MustCompile(`(?s)Invalid Attribute Combination|conflicts with`),
 			},
 		},
 	})

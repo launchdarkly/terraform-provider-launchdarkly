@@ -18,7 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	ldapi "github.com/launchdarkly/api-client-go/v25"
+	ldapi "github.com/launchdarkly/api-client-go/v27"
 )
 
 var (
@@ -42,6 +42,7 @@ type AccessTokenResourceModel struct {
 	ServiceToken      types.Bool   `tfsdk:"service_token"`
 	DefaultAPIVersion types.Int64  `tfsdk:"default_api_version"`
 	Expiry            types.Int64  `tfsdk:"expiry"`
+	NeverExpires      types.Bool   `tfsdk:"never_expires"`
 	Token             types.String `tfsdk:"token"`
 }
 
@@ -122,10 +123,17 @@ func accessTokenSchemaAttributes() map[string]schema.Attribute {
 			// Computed because LaunchDarkly can set an expiry when none is
 			// configured (an account token expiration policy default).
 			Computed:    true,
-			Description: "An expiration date for the access token, expressed as a Unix epoch time in milliseconds. If omitted, the token expires according to your account's token expiration policy, or never if there is none. Removing this argument from your configuration does not remove an expiry that has been set.",
+			Description: "An expiration date for the access token, expressed as a Unix epoch time in milliseconds. If omitted, the token expires according to your account's token expiration policy, or never if there is none. Use `never_expires` to skip that policy default on create. Removing this argument from your configuration does not remove an expiry that has been set. Conflicts with `never_expires`.",
 			Validators: []validator.Int64{
 				// 2000-01-01 UTC in ms; catches expiry given in seconds by mistake.
 				int64validator.AtLeast(946684800000),
+			},
+		},
+		NEVER_EXPIRES: schema.BoolAttribute{
+			Optional: true,
+			Description: addForceNewDescription("When `true`, creates a token that does not expire, skipping the account's default token expiration for this token type. Cannot be combined with `expiry`. The API rejects this with a 400 when the account requires tokens of this type to expire. This argument is create-only and is not returned by the API.", true),
+			PlanModifiers: []planmodifier.Bool{
+				boolplanmodifier.RequiresReplace(),
 			},
 		},
 		TOKEN: schema.StringAttribute{
@@ -193,6 +201,10 @@ func (r *AccessTokenResource) ConfigValidators(_ context.Context) []resource.Con
 			path.MatchRoot(CUSTOM_ROLES),
 			path.MatchRoot(INLINE_ROLES),
 		),
+		resourcevalidator.Conflicting(
+			path.MatchRoot(EXPIRY),
+			path.MatchRoot(NEVER_EXPIRES),
+		),
 	}
 }
 
@@ -250,9 +262,12 @@ func (r *AccessTokenResource) Create(ctx context.Context, req resource.CreateReq
 		body.DefaultApiVersion = &v
 	}
 	// Leave expiry out when unset so LaunchDarkly can apply the account's
-	// token expiration policy.
+	// token expiration policy. never_expires=true skips that default.
 	if !plan.Expiry.IsNull() && !plan.Expiry.IsUnknown() {
 		body.Expiry = ldapi.PtrInt64(plan.Expiry.ValueInt64())
+	}
+	if !plan.NeverExpires.IsNull() && !plan.NeverExpires.IsUnknown() && plan.NeverExpires.ValueBool() {
+		body.NeverExpires = ldapi.PtrBool(true)
 	}
 
 	// Precedence: inline_roles > custom_roles > role.
